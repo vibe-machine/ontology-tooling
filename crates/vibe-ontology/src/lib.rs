@@ -31,5 +31,6 @@ pub mod throwaway_typedb;
 pub mod upgrade_check;
 pub mod upgrade_limits;
 pub mod version;
+pub mod vocabulary;
 
 pub use error::{Error, Result};

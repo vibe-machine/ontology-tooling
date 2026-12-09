@@ -9,6 +9,7 @@ mod check_upgrade;
 mod completions;
 mod corpus;
 mod diff;
+mod import_vocabulary;
 mod prepare_package;
 mod qualify;
 mod release;
@@ -57,6 +58,8 @@ pub enum Command {
     Corpus(corpus::CorpusArgs),
     /// Generate a migration diff between two package versions.
     Diff(diff::DiffArgs),
+    /// Import an external RDF/Turtle/OWL/JSON-LD or JSON Schema vocabulary into Knowledge.
+    ImportVocabulary(Box<import_vocabulary::ImportVocabularyArgs>),
     /// Prepare an ontology package's executable apply units (splits large writes).
     PreparePackage(prepare_package::PreparePackageArgs),
     /// Decide whether a package candidate is fit to release (all checks, PASS or FAIL).
@@ -101,6 +104,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Completions { shell } => completions::run(shell),
         Command::Corpus(args) => corpus::run(&cli, &args).await,
         Command::Diff(args) => diff::run(&cli, &args),
+        Command::ImportVocabulary(args) => import_vocabulary::run(&cli, &args).await,
         Command::PreparePackage(args) => prepare_package::run(&cli, &args),
         Command::Qualify(args) => qualify::run(&cli, &args).await,
         Command::Release(args) => release::run(&cli, &args),
