@@ -192,11 +192,13 @@ fn emit_text(report: &ImportReport) {
         println!("  domains:     {}", report.domains.join(", "));
     }
     println!(
-        "  harvested:   {} concepts ({} top), {} collections, {} crosswalks",
+        "  harvested:   {} concepts ({} top), {} collections, {} crosswalks (unresolved={}, adopted={})",
         report.concept_count,
         report.top_concept_count,
         report.collection_count,
-        report.crosswalk_count
+        report.crosswalk_count,
+        report.unresolved_crosswalk_count,
+        report.adopted_crosswalk_count
     );
     println!(
         "  diff (V10):  +{} added, ~{} changed, -{} deprecated, ={} unchanged",

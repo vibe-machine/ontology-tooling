@@ -86,6 +86,17 @@ impl CrosswalkStrengthKind {
             Self::RelatedMatch => "relatedMatch",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "exactMatch" => Some(Self::ExactMatch),
+            "closeMatch" => Some(Self::CloseMatch),
+            "broadMatch" => Some(Self::BroadMatch),
+            "narrowMatch" => Some(Self::NarrowMatch),
+            "relatedMatch" => Some(Self::RelatedMatch),
+            _ => None,
+        }
+    }
 }
 
 /// Governing standards body (`GoverningBody` sub `Organization`).
@@ -248,24 +259,92 @@ impl ValidationReport {
     }
 }
 
-/// Existing state of a concept in Knowledge prior to re-import (for V10 diffing).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Existing state of a concept in Knowledge prior to re-import (for V10 diffing
+/// and reconciling dropped attributes/edges).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExistingConceptState {
     pub concept_key: String,
     pub source_uri: String,
+    pub pref_label: Option<String>,
     pub definition: Option<String>,
     pub concept_version: Option<String>,
     pub deprecated: bool,
     pub source_construct: Option<String>,
+    pub alt_labels: BTreeSet<String>,
+    pub hidden_labels: BTreeSet<String>,
+    pub notations: BTreeSet<String>,
+    pub scope_notes: BTreeSet<String>,
+    pub examples: BTreeSet<String>,
+    pub vocabulary_notes: BTreeSet<String>,
+    pub editorial_notes: BTreeSet<String>,
+    pub history_notes: BTreeSet<String>,
+    pub change_notes: BTreeSet<String>,
+    pub is_top_concept: bool,
+    pub broader_keys: BTreeSet<String>,
 }
 
-/// Existing state of a `ConceptScheme` in Knowledge prior to re-import.
+/// Existing state of a `VocabularyCollection` in Knowledge prior to re-import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExistingCollectionState {
+    pub collection_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source_uri: Option<String>,
+    pub member_concept_keys: BTreeSet<String>,
+    pub sub_collection_keys: BTreeSet<String>,
+}
+
+/// Existing outgoing `conceptCrosswalk` link stored in Knowledge.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExistingCrosswalkState {
+    pub source_concept_key: String,
+    pub target_concept_key: String,
+    pub target_source_uri: String,
+    pub strength: CrosswalkStrengthKind,
+    pub rationale: Option<String>,
+    pub target_is_placeholder: bool,
+}
+
+/// An existing target `VocabularyConcept` resolved in Knowledge by `sourceUri`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExternalTarget {
+    pub concept_key: String,
+    pub is_placeholder: bool,
+}
+
+/// An unschemed placeholder `VocabularyConcept` in Knowledge whose `sourceUri`
+/// matches an incoming concept of the scheme being imported, along with all
+/// incoming crosswalks waiting to be re-linked to the real concept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPlaceholderAdoption {
+    pub stub_concept_key: String,
+    pub source_uri: String,
+    pub incoming_crosswalks: Vec<ExistingCrosswalkState>,
+}
+
+/// Existing state of a `ConceptScheme` (and relevant cross-scheme targets/placeholders)
+/// in Knowledge prior to import or re-import.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExistingSchemeState {
+    /// True when this state was populated by querying a live TypeDB database.
+    pub live_db_checked: bool,
     pub exists: bool,
     pub scheme_version: Option<String>,
     pub latest_imported_at: Option<String>,
+    pub description: Option<String>,
+    pub governing_body_id: Option<String>,
+    pub governing_body_exists: bool,
+    pub governing_body_source_uri: Option<String>,
+    pub domains: BTreeSet<String>,
     pub concepts: BTreeMap<String, ExistingConceptState>,
+    /// Canonical `(a, b)` intra-scheme `conceptRelatedTo` pairs.
+    pub related_pairs: BTreeSet<(String, String)>,
+    pub collections: BTreeMap<String, ExistingCollectionState>,
+    pub outgoing_crosswalks: BTreeSet<ExistingCrosswalkState>,
+    /// External crosswalk target `sourceUri` -> resolved `VocabularyConcept` in Knowledge.
+    pub known_external_targets: BTreeMap<String, ResolvedExternalTarget>,
+    /// Unschemed placeholders matching incoming concepts of this scheme.
+    pub placeholder_adoptions: Vec<PendingPlaceholderAdoption>,
 }
 
 /// Version diff computed between existing Knowledge state and an incoming import (V10).
@@ -320,6 +399,8 @@ pub struct ImportReport {
     pub top_concept_count: usize,
     pub collection_count: usize,
     pub crosswalk_count: usize,
+    pub unresolved_crosswalk_count: usize,
+    pub adopted_crosswalk_count: usize,
     pub source_construct_counts: BTreeMap<String, usize>,
     pub batch_count: usize,
     pub applied: bool,

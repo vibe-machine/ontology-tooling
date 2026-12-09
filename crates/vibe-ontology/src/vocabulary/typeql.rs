@@ -14,8 +14,10 @@ use crate::competency_questions::iso_now;
 use crate::error::{Error, Result};
 
 use super::ir::{
-    CrosswalkStrengthKind, ExistingConceptState, ExistingSchemeState, FindingSeverity, ImportDiff,
-    SourceConstructKind, TypeQlBatch, ValidationFinding, ValidationReport, VocabularySchemeIr,
+    CrosswalkIr, CrosswalkStrengthKind, ExistingCollectionState, ExistingConceptState,
+    ExistingCrosswalkState, ExistingSchemeState, FindingSeverity, ImportDiff,
+    PendingPlaceholderAdoption, ResolvedExternalTarget, SourceConstructKind, TypeQlBatch,
+    ValidationFinding, ValidationReport, VocabularySchemeIr,
 };
 
 /// Default maximum TypeQL statements per write transaction batch (safely below
@@ -23,14 +25,43 @@ use super::ir::{
 pub const DEFAULT_MAX_BATCH_BLOCKS: usize = 40;
 /// Maximum character budget per batch.
 pub const MAX_BATCH_CHARS: usize = 45_000;
+/// Prefix used for unschemed placeholder `VocabularyConcept`s that preserve
+/// deferred cross-scheme crosswalks until the target vocabulary is imported.
+pub const UNRESOLVED_CONCEPT_PREFIX: &str = "_unresolved:";
 
-/// Plan containing the V10 diff, effective import timestamp, and ordered
-/// transaction-safe TypeQL batches.
+/// Deterministic `conceptKey` for an unschemed placeholder concept standing in
+/// for a not-yet-imported external `sourceUri`.
+pub fn unresolved_placeholder_key(target_uri: &str) -> String {
+    format!("{UNRESOLVED_CONCEPT_PREFIX}{target_uri}")
+}
+
+/// Returns true if a `historyNote` matches the importer's archived-definition
+/// format (`"<version> definition: <old definition>"`), which must be preserved
+/// across re-imports for V10 history even when not present in the source file.
+pub fn is_archived_definition_history_note(note: &str) -> bool {
+    let Some((ver, _)) = note.split_once(" definition: ") else {
+        return false;
+    };
+    !ver.is_empty()
+        && !ver.chars().any(char::is_whitespace)
+        && (ver == "previous"
+            || ver
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == 'v'))
+}
+
+/// Plan containing the V10 diff, effective import timestamp, crosswalk resolution
+/// counts/warnings, and ordered transaction-safe TypeQL batches.
 #[derive(Debug, Clone)]
 pub struct ImportPlan {
     pub imported_at: String,
     pub diff: ImportDiff,
     pub is_noop_reimport: bool,
+    pub resolved_crosswalk_count: usize,
+    pub unresolved_crosswalk_count: usize,
+    pub adopted_crosswalk_count: usize,
+    pub plan_findings: Vec<ValidationFinding>,
     pub batches: Vec<TypeQlBatch>,
     /// Individual executable statements grouped per batch (for live TypeDB execution).
     pub batch_statements: Vec<(String, Vec<String>)>,
@@ -157,9 +188,8 @@ pub fn build_import_plan(
                 diff.added_keys.push(key.clone());
             }
             Some(prev) => {
-                let def_changed = concept.definition.is_some()
-                    && prev.definition.is_some()
-                    && prev.definition != concept.definition;
+                let def_changed =
+                    prev.definition.is_some() && prev.definition != concept.definition;
                 let newly_deprecated_in_source = concept.deprecated && !prev.deprecated;
                 if newly_deprecated_in_source {
                     diff.deprecated_keys.push(key.clone());
@@ -222,8 +252,13 @@ pub fn build_import_plan(
             tql_str(kind.as_str())
         ));
     }
-    let used_strengths: BTreeSet<CrosswalkStrengthKind> =
+    let mut used_strengths: BTreeSet<CrosswalkStrengthKind> =
         scheme.crosswalks.iter().map(|x| x.strength).collect();
+    for adoption in &existing.placeholder_adoptions {
+        for inc in &adoption.incoming_crosswalks {
+            used_strengths.insert(inc.strength);
+        }
+    }
     for strength in used_strengths {
         batcher.push(format!(
             "put $cs isa CrosswalkStrength, has name {};",
@@ -241,17 +276,29 @@ pub fn build_import_plan(
     // ── Phase 2: GoverningBody + ConceptScheme + domains ────────────────────
     batcher.begin_section("scheme");
     if let Some(ref gb) = scheme.governing_body {
-        // Put GoverningBody by key + required name; update optional sourceUri
-        batcher.push(format!(
-            "put $gb isa GoverningBody, has organizationId {}, has name {};",
-            tql_str(&gb.organization_id),
-            tql_str(&gb.name)
-        ));
+        if existing.governing_body_exists {
+            batcher.push(format!(
+                "match $gb isa GoverningBody, has organizationId {};\nupdate $gb has name {};",
+                tql_str(&gb.organization_id),
+                tql_str(&gb.name)
+            ));
+        } else {
+            batcher.push(format!(
+                "put $gb isa GoverningBody, has organizationId {}, has name {};",
+                tql_str(&gb.organization_id),
+                tql_str(&gb.name)
+            ));
+        }
         if let Some(ref uri) = gb.source_uri {
             batcher.push(format!(
                 "match $gb isa GoverningBody, has organizationId {};\nupdate $gb has sourceUri {};",
                 tql_str(&gb.organization_id),
                 tql_str(uri)
+            ));
+        } else if existing.governing_body_source_uri.is_some() || !existing.live_db_checked {
+            batcher.push(format!(
+                "match $gb isa GoverningBody, has organizationId {}, has sourceUri $old;\ndelete has $old of $gb;",
+                tql_str(&gb.organization_id)
             ));
         }
     }
@@ -273,6 +320,12 @@ pub fn build_import_plan(
             tql_str(&scheme.scheme_key),
             updates.join(", ")
         ));
+        if scheme.description.is_none() && existing.description.is_some() {
+            batcher.push(format!(
+                "match $s isa ConceptScheme, has schemeKey {}, has description $old;\ndelete has $old of $s;",
+                tql_str(&scheme.scheme_key)
+            ));
+        }
     } else {
         batcher.push(format!(
             "put $s isa ConceptScheme, has schemeKey {}, has name {}, has schemeVersion {}, has sourceUri {}, has importedAt {imported_at};",
@@ -293,14 +346,44 @@ pub fn build_import_plan(
             tql_str(&scheme.scheme_key),
             opt_updates.join(", ")
         ));
+        if scheme.description.is_none() && !existing.live_db_checked {
+            batcher.push(format!(
+                "match $s isa ConceptScheme, has schemeKey {}, has description $old;\ndelete has $old of $s;",
+                tql_str(&scheme.scheme_key)
+            ));
+        }
     }
 
+    if existing.exists {
+        let new_gb_id = scheme
+            .governing_body
+            .as_ref()
+            .map(|gb| gb.organization_id.as_str());
+        if let Some(ref old_gb_id) = existing.governing_body_id {
+            if new_gb_id != Some(old_gb_id.as_str()) {
+                batcher.push(format!(
+                    "match $s isa ConceptScheme, has schemeKey {}; $g isa GoverningBody, has organizationId {}; $rel isa isGovernedBy, links (governedThing: $s, governingAuthority: $g);\ndelete $rel;",
+                    tql_str(&scheme.scheme_key),
+                    tql_str(old_gb_id)
+                ));
+            }
+        }
+    }
     if let Some(ref gb) = scheme.governing_body {
         batcher.push(format!(
             "match $s isa ConceptScheme, has schemeKey {}; $g isa GoverningBody, has organizationId {};\nput isGovernedBy (governedThing: $s, governingAuthority: $g);",
             tql_str(&scheme.scheme_key),
             tql_str(&gb.organization_id)
         ));
+    }
+    if existing.exists && !scheme.domains.is_empty() {
+        for old_domain in existing.domains.difference(&scheme.domains) {
+            batcher.push(format!(
+                "match $s isa ConceptScheme, has schemeKey {}; $d isa VocabularyDomain, has name {}; $rel isa schemeDomain, links (categorizedScheme: $s, vocabularyDomain: $d);\ndelete $rel;",
+                tql_str(&scheme.scheme_key),
+                tql_str(old_domain)
+            ));
+        }
     }
     for domain in &scheme.domains {
         batcher.push(format!(
@@ -316,11 +399,7 @@ pub fn build_import_plan(
     for (key, concept) in &scheme.concepts {
         let prev = existing.concepts.get(key);
         let def_changed = prev
-            .map(|p| {
-                concept.definition.is_some()
-                    && p.definition.is_some()
-                    && p.definition != concept.definition
-            })
+            .map(|p| p.definition.is_some() && p.definition != concept.definition)
             .unwrap_or(false);
 
         let effective_version = match prev {
@@ -374,7 +453,25 @@ pub fn build_import_plan(
             single_updates.join(", ")
         ));
 
-        // Append previous definition to historyNote when definition changed (V10)
+        // Remove stale single-valued optional attributes dropped in this version
+        if concept.pref_label.is_none()
+            && (prev.is_some_and(|p| p.pref_label.is_some()) || !existing.live_db_checked)
+        {
+            concept_stmts.push(format!(
+                "match $c isa VocabularyConcept, has conceptKey {}, has prefLabel $old;\ndelete has $old of $c;",
+                tql_str(key)
+            ));
+        }
+        if concept.definition.is_none()
+            && (prev.is_some_and(|p| p.definition.is_some()) || !existing.live_db_checked)
+        {
+            concept_stmts.push(format!(
+                "match $c isa VocabularyConcept, has conceptKey {}, has definition $old;\ndelete has $old of $c;",
+                tql_str(key)
+            ));
+        }
+
+        // Append previous definition to historyNote when definition changed or was removed (V10)
         if def_changed {
             if let Some(prev_state) = prev {
                 if let Some(ref old_def) = prev_state.definition {
@@ -393,80 +490,119 @@ pub fn build_import_plan(
             }
         }
 
-        // Multi-valued labels & notes (each put is idempotent)
-        for val in &concept.alt_labels {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has altLabel {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.hidden_labels {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has hiddenLabel {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.notations {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has notation {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.scope_notes {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has scopeNote {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.examples {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has example {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.vocabulary_notes {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has vocabularyNote {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.editorial_notes {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has editorialNote {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.history_notes {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has historyNote {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
-        for val in &concept.change_notes {
-            concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has changeNote {};",
-                tql_str(key),
-                tql_str(val)
-            ));
-        }
+        // Multi-valued labels & notes: delete dropped values, then idempotently put current values
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "altLabel",
+            false,
+            false,
+            &concept.alt_labels,
+            prev.map(|p| &p.alt_labels),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "hiddenLabel",
+            false,
+            false,
+            &concept.hidden_labels,
+            prev.map(|p| &p.hidden_labels),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "notation",
+            false,
+            false,
+            &concept.notations,
+            prev.map(|p| &p.notations),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "scopeNote",
+            false,
+            false,
+            &concept.scope_notes,
+            prev.map(|p| &p.scope_notes),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "example",
+            false,
+            false,
+            &concept.examples,
+            prev.map(|p| &p.examples),
+            existing.live_db_checked,
+        );
+        // `changeNote sub vocabularyNote`, so use exact type `isa! vocabularyNote`
+        // when matching/deleting vocabularyNote to avoid touching changeNote!
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "vocabularyNote",
+            true,
+            false,
+            &concept.vocabulary_notes,
+            prev.map(|p| &p.vocabulary_notes),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "editorialNote",
+            false,
+            false,
+            &concept.editorial_notes,
+            prev.map(|p| &p.editorial_notes),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "historyNote",
+            false,
+            true,
+            &concept.history_notes,
+            prev.map(|p| &p.history_notes),
+            existing.live_db_checked,
+        );
+        push_reconcile_multi_attr(
+            &mut concept_stmts,
+            key,
+            "changeNote",
+            false,
+            false,
+            &concept.change_notes,
+            prev.map(|p| &p.change_notes),
+            existing.live_db_checked,
+        );
 
         // Scheme membership & topConceptOf
-        concept_stmts.push(format!(
-            "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {};\nput conceptInScheme (concept: $c, scheme: $s);",
-            tql_str(key),
-            tql_str(&scheme.scheme_key)
-        ));
-        if concept.is_top_concept {
+        if prev.is_none() || !existing.live_db_checked {
             concept_stmts.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {};\nput topConceptOf (topConcept: $c, topConceptScheme: $s);",
+                "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {};\nput conceptInScheme (concept: $c, scheme: $s);",
+                tql_str(key),
+                tql_str(&scheme.scheme_key)
+            ));
+        }
+        if concept.is_top_concept {
+            if !prev.is_some_and(|p| p.is_top_concept) || !existing.live_db_checked {
+                concept_stmts.push(format!(
+                    "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {};\nput topConceptOf (topConcept: $c, topConceptScheme: $s);",
+                    tql_str(key),
+                    tql_str(&scheme.scheme_key)
+                ));
+            }
+        } else if prev.is_some_and(|p| p.is_top_concept) || !existing.live_db_checked {
+            concept_stmts.push(format!(
+                "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {}; $rel isa topConceptOf, links (topConcept: $c, topConceptScheme: $s);\ndelete $rel;",
                 tql_str(key),
                 tql_str(&scheme.scheme_key)
             ));
@@ -483,124 +619,613 @@ pub fn build_import_plan(
                 tql_str(key)
             ));
         }
-        concept_stmts.push(format!(
-            "match $c isa VocabularyConcept, has conceptKey {}; $sc isa SourceConstruct, has name {};\nput conceptSourceConstruct (classifiedConcept: $c, constructKind: $sc);",
-            tql_str(key),
-            tql_str(target_sc)
-        ));
+        if prev.and_then(|p| p.source_construct.as_deref()) != Some(target_sc)
+            || !existing.live_db_checked
+        {
+            concept_stmts.push(format!(
+                "match $c isa VocabularyConcept, has conceptKey {}; $sc isa SourceConstruct, has name {};\nput conceptSourceConstruct (classifiedConcept: $c, constructKind: $sc);",
+                tql_str(key),
+                tql_str(target_sc)
+            ));
+        }
 
         batcher.push_group(concept_stmts);
     }
 
-    // Deprecate concepts removed since previous version (never hard-deleted!)
+    // Deprecate concepts removed since previous version (never hard-deleted!),
+    // and clear their stale topConceptOf links so they no longer appear as active entry points.
     for (key, prev) in &existing.concepts {
-        if !scheme.concepts.contains_key(key) && !prev.deprecated {
-            batcher.push(format!(
-                "match $c isa VocabularyConcept, has conceptKey {};\nupdate $c has deprecated true, has lastImportedAt {imported_at};",
-                tql_str(key)
-            ));
+        if !scheme.concepts.contains_key(key) {
+            let mut dep_stmts = Vec::new();
+            if !prev.deprecated {
+                dep_stmts.push(format!(
+                    "match $c isa VocabularyConcept, has conceptKey {};\nupdate $c has deprecated true, has lastImportedAt {imported_at};",
+                    tql_str(key)
+                ));
+            }
+            if prev.is_top_concept {
+                dep_stmts.push(format!(
+                    "match $c isa VocabularyConcept, has conceptKey {}; $s isa ConceptScheme, has schemeKey {}; $rel isa topConceptOf, links (topConcept: $c, topConceptScheme: $s);\ndelete $rel;",
+                    tql_str(key),
+                    tql_str(&scheme.scheme_key)
+                ));
+            }
+            batcher.push_group(dep_stmts);
         }
     }
     batcher.flush();
 
     // ── Phase 4: Hierarchy (hasDirectBroader) & Symmetric Related ───────────
     batcher.begin_section("relations");
-    let mut emitted_related: BTreeSet<(String, String)> = BTreeSet::new();
-    for (key, concept) in &scheme.concepts {
-        for parent_key in &concept.broader_keys {
-            batcher.push(format!(
-                "match $n isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {};\nput hasDirectBroader (narrowerThing: $n, directBroaderThing: $b);",
-                tql_str(key),
-                tql_str(parent_key)
-            ));
+
+    // 4a. Delete dropped hasDirectBroader edges (including from removed/deprecated concepts)
+    if existing.live_db_checked {
+        for (key, prev) in &existing.concepts {
+            let desired = scheme.concepts.get(key).map(|c| &c.broader_keys);
+            for old_parent in &prev.broader_keys {
+                if !desired.is_some_and(|set| set.contains(old_parent)) {
+                    batcher.push(format!(
+                        "match $n isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {}; $rel isa hasDirectBroader, links (narrowerThing: $n, directBroaderThing: $b);\ndelete $rel;",
+                        tql_str(key),
+                        tql_str(old_parent)
+                    ));
+                }
+            }
         }
+    } else {
+        for (key, concept) in &scheme.concepts {
+            let mut clauses = vec![
+                format!("$n isa VocabularyConcept, has conceptKey {};", tql_str(key)),
+                "$rel isa hasDirectBroader, links (narrowerThing: $n, directBroaderThing: $b);"
+                    .to_string(),
+                "$b has conceptKey $bk;".to_string(),
+            ];
+            for parent_key in &concept.broader_keys {
+                clauses.push(format!("$bk != {};", tql_str(parent_key)));
+            }
+            batcher.push(format!("match {}\ndelete $rel;", clauses.join(" ")));
+        }
+    }
+
+    // 4b. Delete dropped intra-scheme conceptRelatedTo edges
+    let mut desired_related: BTreeSet<(String, String)> = BTreeSet::new();
+    for (key, concept) in &scheme.concepts {
         for rel_key in &concept.related_keys {
-            let pair = if key <= rel_key {
-                (key.clone(), rel_key.clone())
-            } else {
-                (rel_key.clone(), key.clone())
-            };
-            if emitted_related.insert(pair.clone()) {
+            desired_related.insert(canonical_pair(key, rel_key));
+        }
+    }
+    if existing.live_db_checked {
+        for (a, b) in &existing.related_pairs {
+            if !desired_related.contains(&(a.clone(), b.clone())) {
                 batcher.push(format!(
-                    "match $a isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {};\nput conceptRelatedTo (relatedConcept: $a, relatedConcept: $b);",
-                    tql_str(&pair.0),
-                    tql_str(&pair.1)
+                    "match $a isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {}; $rel isa conceptRelatedTo, links (relatedConcept: $a, relatedConcept: $b);\ndelete $rel;",
+                    tql_str(a),
+                    tql_str(b)
                 ));
             }
+        }
+    } else {
+        for (key, concept) in &scheme.concepts {
+            let mut clauses = vec![
+                format!("$a isa VocabularyConcept, has conceptKey {};", tql_str(key)),
+                format!("$s isa ConceptScheme, has schemeKey {};", tql_str(&scheme.scheme_key)),
+                "conceptInScheme (concept: $b, scheme: $s);".to_string(),
+                "$rel isa conceptRelatedTo, links (relatedConcept: $a, relatedConcept: $b);"
+                    .to_string(),
+                "not { $a is $b; };".to_string(),
+                "$b has conceptKey $bk;".to_string(),
+            ];
+            for rel_key in &concept.related_keys {
+                clauses.push(format!("$bk != {};", tql_str(rel_key)));
+            }
+            batcher.push(format!("match {}\ndelete $rel;", clauses.join(" ")));
+        }
+    }
+
+    // 4c. Put desired hasDirectBroader & conceptRelatedTo edges
+    for (key, concept) in &scheme.concepts {
+        let prev_broader = existing.concepts.get(key).map(|p| &p.broader_keys);
+        for parent_key in &concept.broader_keys {
+            if !existing.live_db_checked
+                || !prev_broader.is_some_and(|set| set.contains(parent_key))
+            {
+                batcher.push(format!(
+                    "match $n isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {};\nput hasDirectBroader (narrowerThing: $n, directBroaderThing: $b);",
+                    tql_str(key),
+                    tql_str(parent_key)
+                ));
+            }
+        }
+    }
+    for pair in &desired_related {
+        if !existing.live_db_checked || !existing.related_pairs.contains(pair) {
+            batcher.push(format!(
+                "match $a isa VocabularyConcept, has conceptKey {}; $b isa VocabularyConcept, has conceptKey {};\nput conceptRelatedTo (relatedConcept: $a, relatedConcept: $b);",
+                tql_str(&pair.0),
+                tql_str(&pair.1)
+            ));
         }
     }
     batcher.flush();
 
     // ── Phase 5: Collections & nested sub-collections ───────────────────────
-    if !scheme.collections.is_empty() {
+    if !scheme.collections.is_empty() || !existing.collections.is_empty() {
         batcher.begin_section("collections");
+
+        // 5a. Remove collections dropped completely in the new version
+        for old_col_key in existing.collections.keys() {
+            if !scheme.collections.contains_key(old_col_key) {
+                batcher.push_group(vec![
+                    format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}; $rel isa conceptInCollection, links (memberCollection: $col);\ndelete $rel;",
+                        tql_str(old_col_key)
+                    ),
+                    format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}; $rel isa collectionInCollection, links (parentCollection: $col);\ndelete $rel;",
+                        tql_str(old_col_key)
+                    ),
+                    format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}; $rel isa collectionInCollection, links (subCollection: $col);\ndelete $rel;",
+                        tql_str(old_col_key)
+                    ),
+                    format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}; $rel isa collectionInScheme, links (schemeCollection: $col);\ndelete $rel;",
+                        tql_str(old_col_key)
+                    ),
+                    format!(
+                        "match $col isa VocabularyCollection, has collectionKey {};\ndelete $col;",
+                        tql_str(old_col_key)
+                    ),
+                ]);
+            }
+        }
+
+        // 5b. Upsert / update collection entities & optional attributes
         for (col_key, col) in &scheme.collections {
-            let mut stmts = vec![format!(
-                "put $col isa VocabularyCollection, has collectionKey {}, has name {};",
-                tql_str(col_key),
-                tql_str(&col.name)
-            )];
-            let mut opt_updates = Vec::new();
-            if let Some(ref desc) = col.description {
-                opt_updates.push(format!("has description {}", tql_str(desc)));
-            }
-            if let Some(ref uri) = col.source_uri {
-                opt_updates.push(format!("has sourceUri {}", tql_str(uri)));
-            }
-            if !opt_updates.is_empty() {
+            let prev_col = existing.collections.get(col_key);
+            let mut stmts = Vec::new();
+            if let Some(prev) = prev_col {
+                let mut updates = vec![format!("has name {}", tql_str(&col.name))];
+                if let Some(ref desc) = col.description {
+                    updates.push(format!("has description {}", tql_str(desc)));
+                }
+                if let Some(ref uri) = col.source_uri {
+                    updates.push(format!("has sourceUri {}", tql_str(uri)));
+                }
                 stmts.push(format!(
                     "match $col isa VocabularyCollection, has collectionKey {};\nupdate $col {};",
                     tql_str(col_key),
-                    opt_updates.join(", ")
+                    updates.join(", ")
+                ));
+                if col.description.is_none() && prev.description.is_some() {
+                    stmts.push(format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}, has description $old;\ndelete has $old of $col;",
+                        tql_str(col_key)
+                    ));
+                }
+                if col.source_uri.is_none() && prev.source_uri.is_some() {
+                    stmts.push(format!(
+                        "match $col isa VocabularyCollection, has collectionKey {}, has sourceUri $old;\ndelete has $old of $col;",
+                        tql_str(col_key)
+                    ));
+                }
+            } else {
+                stmts.push(format!(
+                    "put $col isa VocabularyCollection, has collectionKey {}, has name {};",
+                    tql_str(col_key),
+                    tql_str(&col.name)
+                ));
+                let mut opt_updates = Vec::new();
+                if let Some(ref desc) = col.description {
+                    opt_updates.push(format!("has description {}", tql_str(desc)));
+                }
+                if let Some(ref uri) = col.source_uri {
+                    opt_updates.push(format!("has sourceUri {}", tql_str(uri)));
+                }
+                if !opt_updates.is_empty() {
+                    stmts.push(format!(
+                        "match $col isa VocabularyCollection, has collectionKey {};\nupdate $col {};",
+                        tql_str(col_key),
+                        opt_updates.join(", ")
+                    ));
+                }
+                if !existing.live_db_checked {
+                    if col.description.is_none() {
+                        stmts.push(format!(
+                            "match $col isa VocabularyCollection, has collectionKey {}, has description $old;\ndelete has $old of $col;",
+                            tql_str(col_key)
+                        ));
+                    }
+                    if col.source_uri.is_none() {
+                        stmts.push(format!(
+                            "match $col isa VocabularyCollection, has collectionKey {}, has sourceUri $old;\ndelete has $old of $col;",
+                            tql_str(col_key)
+                        ));
+                    }
+                }
+                stmts.push(format!(
+                    "match $col isa VocabularyCollection, has collectionKey {}; $s isa ConceptScheme, has schemeKey {};\nput collectionInScheme (schemeCollection: $col, owningScheme: $s);",
+                    tql_str(col_key),
+                    tql_str(&scheme.scheme_key)
                 ));
             }
-            stmts.push(format!(
-                "match $col isa VocabularyCollection, has collectionKey {}; $s isa ConceptScheme, has schemeKey {};\nput collectionInScheme (schemeCollection: $col, owningScheme: $s);",
-                tql_str(col_key),
-                tql_str(&scheme.scheme_key)
-            ));
             batcher.push_group(stmts);
         }
+
+        // 5c. Reconcile conceptInCollection & collectionInCollection memberships
         for (col_key, col) in &scheme.collections {
+            let prev_col = existing.collections.get(col_key);
+            if existing.live_db_checked {
+                if let Some(prev) = prev_col {
+                    for old_member in prev
+                        .member_concept_keys
+                        .difference(&col.member_concept_keys)
+                    {
+                        batcher.push(format!(
+                            "match $c isa VocabularyConcept, has conceptKey {}; $col isa VocabularyCollection, has collectionKey {}; $rel isa conceptInCollection, links (collectedConcept: $c, memberCollection: $col);\ndelete $rel;",
+                            tql_str(old_member),
+                            tql_str(col_key)
+                        ));
+                    }
+                    for old_sub in prev.sub_collection_keys.difference(&col.sub_collection_keys) {
+                        batcher.push(format!(
+                            "match $sub isa VocabularyCollection, has collectionKey {}; $par isa VocabularyCollection, has collectionKey {}; $rel isa collectionInCollection, links (subCollection: $sub, parentCollection: $par);\ndelete $rel;",
+                            tql_str(old_sub),
+                            tql_str(col_key)
+                        ));
+                    }
+                }
+            } else {
+                let mut member_clauses = vec![
+                    format!(
+                        "$col isa VocabularyCollection, has collectionKey {};",
+                        tql_str(col_key)
+                    ),
+                    "$rel isa conceptInCollection, links (collectedConcept: $c, memberCollection: $col);"
+                        .to_string(),
+                    "$c has conceptKey $ck;".to_string(),
+                ];
+                for m in &col.member_concept_keys {
+                    member_clauses.push(format!("$ck != {};", tql_str(m)));
+                }
+                batcher.push(format!("match {}\ndelete $rel;", member_clauses.join(" ")));
+
+                let mut sub_clauses = vec![
+                    format!(
+                        "$par isa VocabularyCollection, has collectionKey {};",
+                        tql_str(col_key)
+                    ),
+                    "$rel isa collectionInCollection, links (subCollection: $sub, parentCollection: $par);"
+                        .to_string(),
+                    "$sub has collectionKey $sk;".to_string(),
+                ];
+                for s in &col.sub_collection_keys {
+                    sub_clauses.push(format!("$sk != {};", tql_str(s)));
+                }
+                batcher.push(format!("match {}\ndelete $rel;", sub_clauses.join(" ")));
+            }
+
             for member_key in &col.member_concept_keys {
-                batcher.push(format!(
-                    "match $c isa VocabularyConcept, has conceptKey {}; $col isa VocabularyCollection, has collectionKey {};\nput conceptInCollection (collectedConcept: $c, memberCollection: $col);",
-                    tql_str(member_key),
-                    tql_str(col_key)
-                ));
+                if !existing.live_db_checked
+                    || !prev_col.is_some_and(|p| p.member_concept_keys.contains(member_key))
+                {
+                    batcher.push(format!(
+                        "match $c isa VocabularyConcept, has conceptKey {}; $col isa VocabularyCollection, has collectionKey {};\nput conceptInCollection (collectedConcept: $c, memberCollection: $col);",
+                        tql_str(member_key),
+                        tql_str(col_key)
+                    ));
+                }
             }
             for sub_key in &col.sub_collection_keys {
-                batcher.push(format!(
-                    "match $sub isa VocabularyCollection, has collectionKey {}; $par isa VocabularyCollection, has collectionKey {};\nput collectionInCollection (subCollection: $sub, parentCollection: $par);",
-                    tql_str(sub_key),
-                    tql_str(col_key)
-                ));
+                if !existing.live_db_checked
+                    || !prev_col.is_some_and(|p| p.sub_collection_keys.contains(sub_key))
+                {
+                    batcher.push(format!(
+                        "match $sub isa VocabularyCollection, has collectionKey {}; $par isa VocabularyCollection, has collectionKey {};\nput collectionInCollection (subCollection: $sub, parentCollection: $par);",
+                        tql_str(sub_key),
+                        tql_str(col_key)
+                    ));
+                }
             }
         }
         batcher.flush();
     }
 
-    // ── Phase 6: Crosswalks (preserve cross-scheme links by target sourceUri) ─
-    if !scheme.crosswalks.is_empty() {
-        batcher.begin_section("crosswalks");
-        for xw in &scheme.crosswalks {
-            let target_match = match &xw.target_concept_key {
-                Some(tkey) => format!("$dst isa VocabularyConcept, has conceptKey {};", tql_str(tkey)),
-                None => format!("$dst isa VocabularyConcept, has sourceUri {};", tql_str(&xw.target_uri)),
-            };
-            let mut stmt = format!(
-                "match $src isa VocabularyConcept, has conceptKey {}; {target_match} $str isa CrosswalkStrength, has name {};\nput $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);",
-                tql_str(&xw.source_concept_key),
-                tql_str(xw.strength.as_str())
+    // ── Phase 6: Crosswalks (order-independent resolution, diffing & placeholder adoption) ─
+    let mut resolved_crosswalk_count: usize = 0;
+    let mut unresolved_crosswalk_count: usize = 0;
+    let mut adopted_crosswalk_count: usize = 0;
+    let mut plan_findings: Vec<ValidationFinding> = Vec::new();
+
+    // Keyed by (source_concept_key, target_concept_key, strength) -> rationale
+    let mut desired_keyed_crosswalks: BTreeMap<
+        (String, String, CrosswalkStrengthKind),
+        Option<String>,
+    > = BTreeMap::new();
+    let mut placeholders_to_put: BTreeMap<String, String> = BTreeMap::new();
+    let mut offline_external_crosswalks: Vec<&CrosswalkIr> = Vec::new();
+
+    for xw in &scheme.crosswalks {
+        if let Some(ref tkey) = xw.target_concept_key {
+            resolved_crosswalk_count += 1;
+            desired_keyed_crosswalks.insert(
+                (xw.source_concept_key.clone(), tkey.clone(), xw.strength),
+                xw.rationale.clone(),
             );
-            if let Some(ref rationale) = xw.rationale {
-                stmt.push_str(&format!(
-                    "\nupdate $xw has crosswalkRationale {};",
-                    tql_str(rationale)
-                ));
+        } else if existing.live_db_checked {
+            match existing.known_external_targets.get(&xw.target_uri) {
+                Some(target) if !target.is_placeholder => {
+                    resolved_crosswalk_count += 1;
+                    desired_keyed_crosswalks.insert(
+                        (
+                            xw.source_concept_key.clone(),
+                            target.concept_key.clone(),
+                            xw.strength,
+                        ),
+                        xw.rationale.clone(),
+                    );
+                }
+                Some(target) => {
+                    unresolved_crosswalk_count += 1;
+                    desired_keyed_crosswalks.insert(
+                        (
+                            xw.source_concept_key.clone(),
+                            target.concept_key.clone(),
+                            xw.strength,
+                        ),
+                        xw.rationale.clone(),
+                    );
+                    plan_findings.push(ValidationFinding {
+                        code: "UNRESOLVED_CROSSWALK".to_string(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "crosswalk '{}' --{}--> '{}' deferred via placeholder: target vocabulary is not yet imported (will link automatically once imported)",
+                            xw.source_concept_key,
+                            xw.strength.as_str(),
+                            xw.target_uri
+                        ),
+                        concept_key: Some(xw.source_concept_key.clone()),
+                        related_concept_key: Some(xw.target_uri.clone()),
+                    });
+                }
+                None => {
+                    unresolved_crosswalk_count += 1;
+                    let stub_key = unresolved_placeholder_key(&xw.target_uri);
+                    placeholders_to_put.insert(stub_key.clone(), xw.target_uri.clone());
+                    desired_keyed_crosswalks.insert(
+                        (xw.source_concept_key.clone(), stub_key, xw.strength),
+                        xw.rationale.clone(),
+                    );
+                    plan_findings.push(ValidationFinding {
+                        code: "UNRESOLVED_CROSSWALK".to_string(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "crosswalk '{}' --{}--> '{}' deferred via placeholder: target vocabulary is not yet imported (will link automatically once imported)",
+                            xw.source_concept_key,
+                            xw.strength.as_str(),
+                            xw.target_uri
+                        ),
+                        concept_key: Some(xw.source_concept_key.clone()),
+                        related_concept_key: Some(xw.target_uri.clone()),
+                    });
+                }
+            }
+        } else {
+            unresolved_crosswalk_count += 1;
+            offline_external_crosswalks.push(xw);
+            plan_findings.push(ValidationFinding {
+                code: "UNRESOLVED_CROSSWALK".to_string(),
+                severity: FindingSeverity::Warning,
+                message: format!(
+                    "crosswalk '{}' --{}--> '{}' references an external target URI not present in this file (offline mode cannot verify it exists in Knowledge; import the target vocabulary first before applying generated batches)",
+                    xw.source_concept_key,
+                    xw.strength.as_str(),
+                    xw.target_uri
+                ),
+                concept_key: Some(xw.source_concept_key.clone()),
+                related_concept_key: Some(xw.target_uri.clone()),
+            });
+        }
+    }
+
+    let incoming_uri_to_key: BTreeMap<&str, &str> = scheme
+        .concepts
+        .iter()
+        .map(|(k, c)| (c.source_uri.as_str(), k.as_str()))
+        .collect();
+    let has_adoptions = existing
+        .placeholder_adoptions
+        .iter()
+        .any(|a| incoming_uri_to_key.contains_key(a.source_uri.as_str()));
+
+    if !desired_keyed_crosswalks.is_empty()
+        || !offline_external_crosswalks.is_empty()
+        || !existing.outgoing_crosswalks.is_empty()
+        || has_adoptions
+    {
+        batcher.begin_section("crosswalks");
+
+        // 6a. Create unschemed placeholder concepts for not-yet-imported external targets
+        for (stub_key, target_uri) in &placeholders_to_put {
+            batcher.push(format!(
+                "put $dst isa VocabularyConcept, has conceptKey {}, has sourceUri {};",
+                tql_str(stub_key),
+                tql_str(target_uri)
+            ));
+        }
+
+        // 6b. Delete dropped outgoing crosswalks and stale crosswalkRationales
+        let mut candidate_orphan_stubs: BTreeSet<String> = BTreeSet::new();
+        if existing.live_db_checked {
+            for old_xw in &existing.outgoing_crosswalks {
+                let key = (
+                    old_xw.source_concept_key.clone(),
+                    old_xw.target_concept_key.clone(),
+                    old_xw.strength,
+                );
+                match desired_keyed_crosswalks.get(&key) {
+                    None => {
+                        batcher.push(format!(
+                            "match $src isa VocabularyConcept, has conceptKey {}; $dst isa VocabularyConcept, has conceptKey {}; $str isa CrosswalkStrength, has name {}; $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);\ndelete $xw;",
+                            tql_str(&old_xw.source_concept_key),
+                            tql_str(&old_xw.target_concept_key),
+                            tql_str(old_xw.strength.as_str())
+                        ));
+                        if old_xw.target_is_placeholder {
+                            candidate_orphan_stubs.insert(old_xw.target_concept_key.clone());
+                        }
+                    }
+                    Some(new_rationale) => {
+                        if old_xw.rationale.is_some() && new_rationale.is_none() {
+                            batcher.push(format!(
+                                "match $src isa VocabularyConcept, has conceptKey {}; $dst isa VocabularyConcept, has conceptKey {}; $str isa CrosswalkStrength, has name {}; $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str), has crosswalkRationale $old;\ndelete has $old of $xw;",
+                                tql_str(&old_xw.source_concept_key),
+                                tql_str(&old_xw.target_concept_key),
+                                tql_str(old_xw.strength.as_str())
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Offline mode: declaratively prune outgoing crosswalks not in the incoming set
+            let mut by_source: BTreeMap<&str, Vec<(&str, CrosswalkStrengthKind)>> = BTreeMap::new();
+            for xw in &scheme.crosswalks {
+                by_source
+                    .entry(xw.source_concept_key.as_str())
+                    .or_default()
+                    .push((xw.target_uri.as_str(), xw.strength));
+            }
+            for key in scheme.concepts.keys() {
+                let mut clauses = vec![
+                    format!("$src isa VocabularyConcept, has conceptKey {};", tql_str(key)),
+                    "$xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);".to_string(),
+                    "$dst has sourceUri $dstUri;".to_string(),
+                    "$str has name $strName;".to_string(),
+                ];
+                if let Some(kept) = by_source.get(key.as_str()) {
+                    for (uri, strength) in kept {
+                        clauses.push(format!(
+                            "not {{ $dstUri == {}; $strName == {}; }};",
+                            tql_str(uri),
+                            tql_str(strength.as_str())
+                        ));
+                    }
+                }
+                batcher.push(format!("match {}\ndelete $xw;", clauses.join(" ")));
+            }
+        }
+
+        // 6c. Put desired crosswalks (keyed targets: in-scheme, resolved live targets, or live placeholders)
+        let existing_xw_map: BTreeMap<(&str, &str, CrosswalkStrengthKind), Option<&str>> = existing
+            .outgoing_crosswalks
+            .iter()
+            .map(|x| {
+                (
+                    (
+                        x.source_concept_key.as_str(),
+                        x.target_concept_key.as_str(),
+                        x.strength,
+                    ),
+                    x.rationale.as_deref(),
+                )
+            })
+            .collect();
+
+        for ((src_key, dst_key, strength), rationale) in &desired_keyed_crosswalks {
+            let already_identical = existing.live_db_checked
+                && existing_xw_map
+                    .get(&(src_key.as_str(), dst_key.as_str(), *strength))
+                    .is_some_and(|old_rat| *old_rat == rationale.as_deref());
+            if already_identical {
+                continue;
+            }
+            let mut stmt = format!(
+                "match $src isa VocabularyConcept, has conceptKey {}; $dst isa VocabularyConcept, has conceptKey {}; $str isa CrosswalkStrength, has name {};\nput $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);",
+                tql_str(src_key),
+                tql_str(dst_key),
+                tql_str(strength.as_str())
+            );
+            if let Some(ref rat) = rationale {
+                stmt.push_str(&format!("\nupdate $xw has crosswalkRationale {};", tql_str(rat)));
             }
             batcher.push(stmt);
         }
+
+        // Offline external crosswalks (matched by sourceUri)
+        for xw in offline_external_crosswalks {
+            let mut stmt = format!(
+                "match $src isa VocabularyConcept, has conceptKey {}; $dst isa VocabularyConcept, has sourceUri {}; $str isa CrosswalkStrength, has name {};\nput $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);",
+                tql_str(&xw.source_concept_key),
+                tql_str(&xw.target_uri),
+                tql_str(xw.strength.as_str())
+            );
+            if let Some(ref rat) = xw.rationale {
+                stmt.push_str(&format!("\nupdate $xw has crosswalkRationale {};", tql_str(rat)));
+            }
+            batcher.push(stmt);
+        }
+
+        // 6d. Adopt any pending placeholders whose sourceUri is now provided by this scheme
+        for adoption in &existing.placeholder_adoptions {
+            let Some(&real_key) = incoming_uri_to_key.get(adoption.source_uri.as_str()) else {
+                continue;
+            };
+            let mut stmts = Vec::new();
+            for inc in &adoption.incoming_crosswalks {
+                let mut relink = format!(
+                    "match $src isa VocabularyConcept, has conceptKey {}; $dst isa VocabularyConcept, has conceptKey {}; $str isa CrosswalkStrength, has name {};\nput $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);",
+                    tql_str(&inc.source_concept_key),
+                    tql_str(real_key),
+                    tql_str(inc.strength.as_str())
+                );
+                if let Some(ref rat) = inc.rationale {
+                    relink.push_str(&format!(
+                        "\nupdate $xw has crosswalkRationale {};",
+                        tql_str(rat)
+                    ));
+                }
+                stmts.push(relink);
+                stmts.push(format!(
+                    "match $src isa VocabularyConcept, has conceptKey {}; $stub isa VocabularyConcept, has conceptKey {}; $str isa CrosswalkStrength, has name {}; $xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $stub, strength: $str);\ndelete $xw;",
+                    tql_str(&inc.source_concept_key),
+                    tql_str(&adoption.stub_concept_key),
+                    tql_str(inc.strength.as_str())
+                ));
+                adopted_crosswalk_count += 1;
+            }
+            stmts.push(format!(
+                "match $stub isa VocabularyConcept, has conceptKey {}; not {{ conceptInScheme (concept: $stub, scheme: $anyScheme); }}; not {{ conceptCrosswalk (targetConcept: $stub); }}; not {{ conceptCrosswalk (sourceConcept: $stub); }};\ndelete $stub;",
+                tql_str(&adoption.stub_concept_key)
+            ));
+            batcher.push_group(stmts);
+        }
+        if adopted_crosswalk_count > 0 {
+            plan_findings.push(ValidationFinding {
+                code: "RESOLVED_CROSSWALK".to_string(),
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "resolved {adopted_crosswalk_count} deferred incoming crosswalk(s) from previously imported vocabularies"
+                ),
+                concept_key: None,
+                related_concept_key: None,
+            });
+        }
+
+        // 6e. Clean up any orphaned unschemed placeholders after crosswalk removals
+        let still_targeted_stubs: BTreeSet<&str> = desired_keyed_crosswalks
+            .keys()
+            .map(|(_, dst, _)| dst.as_str())
+            .collect();
+        for stub_key in candidate_orphan_stubs {
+            if !still_targeted_stubs.contains(stub_key.as_str()) {
+                batcher.push(format!(
+                    "match $stub isa VocabularyConcept, has conceptKey {}; not {{ conceptInScheme (concept: $stub, scheme: $anyScheme); }}; not {{ conceptCrosswalk (targetConcept: $stub); }}; not {{ conceptCrosswalk (sourceConcept: $stub); }};\ndelete $stub;",
+                    tql_str(&stub_key)
+                ));
+            }
+        }
+
         batcher.flush();
     }
 
@@ -655,8 +1280,73 @@ pub fn build_import_plan(
         imported_at,
         diff,
         is_noop_reimport,
+        resolved_crosswalk_count,
+        unresolved_crosswalk_count,
+        adopted_crosswalk_count,
+        plan_findings,
         batches,
         batch_statements,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_reconcile_multi_attr(
+    stmts: &mut Vec<String>,
+    concept_key: &str,
+    attr_name: &str,
+    exact_type: bool,
+    preserve_archived_history: bool,
+    incoming: &BTreeSet<String>,
+    existing_vals: Option<&BTreeSet<String>>,
+    live_db_checked: bool,
+) {
+    if live_db_checked {
+        if let Some(prev_vals) = existing_vals {
+            let type_guard = if exact_type {
+                format!(" $v isa! {attr_name};")
+            } else {
+                String::new()
+            };
+            for old_val in prev_vals {
+                if incoming.contains(old_val)
+                    || (preserve_archived_history && is_archived_definition_history_note(old_val))
+                {
+                    continue;
+                }
+                stmts.push(format!(
+                    "match $c isa VocabularyConcept, has conceptKey {}, has {attr_name} $v;{type_guard} $v == {};\ndelete has $v of $c;",
+                    tql_str(concept_key),
+                    tql_str(old_val)
+                ));
+            }
+        }
+    } else {
+        let mut clauses = vec![format!(
+            "$c isa VocabularyConcept, has conceptKey {}, has {attr_name} $v;",
+            tql_str(concept_key)
+        )];
+        if exact_type {
+            clauses.push(format!("$v isa! {attr_name};"));
+        }
+        if preserve_archived_history {
+            clauses.push(
+                "not { $v like \"^(previous|v?[0-9][^ ]*) definition: \"; };".to_string(),
+            );
+        }
+        for keep in incoming {
+            clauses.push(format!("$v != {};", tql_str(keep)));
+        }
+        stmts.push(format!("match {}\ndelete has $v of $c;", clauses.join(" ")));
+    }
+
+    for val in incoming {
+        if !live_db_checked || !existing_vals.is_some_and(|p| p.contains(val)) {
+            stmts.push(format!(
+                "match $c isa VocabularyConcept, has conceptKey {};\nput $c has {attr_name} {};",
+                tql_str(concept_key),
+                tql_str(val)
+            ));
+        }
     }
 }
 
@@ -750,15 +1440,235 @@ async fn connect(target: &TypeDbTarget) -> Result<TypeDBDriver> {
         .map_err(|e| Error::TypeDb(e.to_string()))
 }
 
-/// Inspect Knowledge for an existing `ConceptScheme` and its concepts so re-import
-/// can compute the V10 diff (`added`, `definition-changed`, `deprecated`).
+/// Inspect Knowledge for an existing `ConceptScheme` and all of its stored
+/// concepts, labels, notes, hierarchy, related links, collections, and crosswalks.
 pub async fn fetch_existing_scheme_state(
     target: &TypeDbTarget,
     database: &str,
     scheme_key: &str,
 ) -> Result<ExistingSchemeState> {
     let driver = connect(target).await?;
-    let mut state = ExistingSchemeState::default();
+    fetch_existing_state_with_driver(&driver, database, scheme_key, None).await
+}
+
+/// Inspect Knowledge for both an existing `ConceptScheme` (if already loaded)
+/// and cross-scheme context needed for `scheme` (existing external crosswalk
+/// targets by `sourceUri`, pending `_unresolved:` placeholders matching incoming
+/// concepts, and existing `GoverningBody` state).
+pub async fn fetch_existing_import_state(
+    target: &TypeDbTarget,
+    database: &str,
+    scheme: &VocabularySchemeIr,
+) -> Result<ExistingSchemeState> {
+    let driver = connect(target).await?;
+    fetch_existing_state_with_driver(&driver, database, &scheme.scheme_key, Some(scheme)).await
+}
+
+async fn fetch_existing_state_with_driver(
+    driver: &TypeDBDriver,
+    database: &str,
+    scheme_key: &str,
+    incoming_scheme: Option<&VocabularySchemeIr>,
+) -> Result<ExistingSchemeState> {
+    let mut state = ExistingSchemeState {
+        live_db_checked: true,
+        ..ExistingSchemeState::default()
+    };
+
+    // 0a. Check whether incoming GoverningBody already exists (to avoid @key put collisions on rename)
+    if let Some(gb) = incoming_scheme.and_then(|s| s.governing_body.as_ref()) {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $gb isa GoverningBody, has organizationId {};\ntry {{ $gb has sourceUri $uri; }};\nselect $gb, $uri;",
+            tql_str(&gb.organization_id)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                state.governing_body_exists = true;
+                if let Some(uri) = row
+                    .get("uri")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                {
+                    state.governing_body_source_uri = Some(uri.to_string());
+                }
+            }
+        }
+    }
+
+    // 0b. Resolve external crosswalk target URIs already present in Knowledge
+    if let Some(scheme) = incoming_scheme {
+        let ext_uris: Vec<&str> = scheme
+            .crosswalks
+            .iter()
+            .filter(|xw| xw.target_concept_key.is_none())
+            .map(|xw| xw.target_uri.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        for chunk in ext_uris.chunks(25) {
+            let tx = driver
+                .transaction(database, TransactionType::Read)
+                .await
+                .map_err(|e| Error::TypeDb(e.to_string()))?;
+            let uri_disj = chunk
+                .iter()
+                .map(|u| format!("{{ $uri == {}; }}", tql_str(u)))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let q = format!(
+                "match $c isa VocabularyConcept, has conceptKey $key, has sourceUri $uri;\n{uri_disj};\ntry {{ conceptInScheme (concept: $c, scheme: $s); $s has schemeKey $sk; }};\nselect $key, $uri, $sk;"
+            );
+            let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+            if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+                while let Some(row) = stream.next().await {
+                    let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                    let Some(key) = row
+                        .get("key")
+                        .map_err(|e| Error::TypeDb(e.to_string()))?
+                        .and_then(|c| c.try_get_string())
+                        .map(ToOwned::to_owned)
+                    else {
+                        continue;
+                    };
+                    let Some(uri) = row
+                        .get("uri")
+                        .map_err(|e| Error::TypeDb(e.to_string()))?
+                        .and_then(|c| c.try_get_string())
+                        .map(ToOwned::to_owned)
+                    else {
+                        continue;
+                    };
+                    let in_scheme = row
+                        .get("sk")
+                        .map_err(|e| Error::TypeDb(e.to_string()))?
+                        .and_then(|c| c.try_get_string())
+                        .is_some();
+                    let is_placeholder = !in_scheme && key.starts_with(UNRESOLVED_CONCEPT_PREFIX);
+                    if in_scheme {
+                        // Prefer a real schemed concept over any placeholder
+                        state.known_external_targets.insert(
+                            uri,
+                            ResolvedExternalTarget {
+                                concept_key: key,
+                                is_placeholder: false,
+                            },
+                        );
+                    } else if is_placeholder {
+                        state
+                            .known_external_targets
+                            .entry(uri)
+                            .or_insert(ResolvedExternalTarget {
+                                concept_key: key,
+                                is_placeholder: true,
+                            });
+                    }
+                }
+            }
+        }
+
+        // 0c. Discover any pending `_unresolved:` placeholders whose sourceUri matches an incoming concept
+        let incoming_uris: BTreeSet<&str> = scheme
+            .concepts
+            .values()
+            .map(|c| c.source_uri.as_str())
+            .collect();
+        if !incoming_uris.is_empty() {
+            let mut matching_stubs: Vec<(String, String)> = Vec::new();
+            {
+                let tx = driver
+                    .transaction(database, TransactionType::Read)
+                    .await
+                    .map_err(|e| Error::TypeDb(e.to_string()))?;
+                let q = format!(
+                    "match $stub isa VocabularyConcept, has conceptKey $stubKey, has sourceUri $uri;\n$stubKey like \"^{UNRESOLVED_CONCEPT_PREFIX}\";\nnot {{ conceptInScheme (concept: $stub, scheme: $anyScheme); }};\nselect $stubKey, $uri;"
+                );
+                let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+                if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+                    while let Some(row) = stream.next().await {
+                        let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                        let Some(stub_key) = row
+                            .get("stubKey")
+                            .map_err(|e| Error::TypeDb(e.to_string()))?
+                            .and_then(|c| c.try_get_string())
+                            .map(ToOwned::to_owned)
+                        else {
+                            continue;
+                        };
+                        let Some(uri) = row
+                            .get("uri")
+                            .map_err(|e| Error::TypeDb(e.to_string()))?
+                            .and_then(|c| c.try_get_string())
+                            .map(ToOwned::to_owned)
+                        else {
+                            continue;
+                        };
+                        if incoming_uris.contains(uri.as_str()) {
+                            matching_stubs.push((stub_key, uri));
+                        }
+                    }
+                }
+            }
+
+            for (stub_key, uri) in matching_stubs {
+                let mut incoming_crosswalks = Vec::new();
+                let tx = driver
+                    .transaction(database, TransactionType::Read)
+                    .await
+                    .map_err(|e| Error::TypeDb(e.to_string()))?;
+                let q = format!(
+                    "match $stub isa VocabularyConcept, has conceptKey {};\n$xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $stub, strength: $str);\n$src has conceptKey $srcKey;\n$str has name $strName;\ntry {{ $xw has crosswalkRationale $rat; }};\nselect $srcKey, $strName, $rat;",
+                    tql_str(&stub_key)
+                );
+                let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+                if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+                    while let Some(row) = stream.next().await {
+                        let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                        let Some(src_key) = row
+                            .get("srcKey")
+                            .map_err(|e| Error::TypeDb(e.to_string()))?
+                            .and_then(|c| c.try_get_string())
+                            .map(ToOwned::to_owned)
+                        else {
+                            continue;
+                        };
+                        let Some(strength) = row
+                            .get("strName")
+                            .map_err(|e| Error::TypeDb(e.to_string()))?
+                            .and_then(|c| c.try_get_string())
+                            .and_then(CrosswalkStrengthKind::parse)
+                        else {
+                            continue;
+                        };
+                        let rationale = row
+                            .get("rat")
+                            .map_err(|e| Error::TypeDb(e.to_string()))?
+                            .and_then(|c| c.try_get_string())
+                            .map(ToOwned::to_owned);
+                        incoming_crosswalks.push(ExistingCrosswalkState {
+                            source_concept_key: src_key,
+                            target_concept_key: stub_key.clone(),
+                            target_source_uri: uri.clone(),
+                            strength,
+                            rationale,
+                            target_is_placeholder: true,
+                        });
+                    }
+                }
+                state.placeholder_adoptions.push(PendingPlaceholderAdoption {
+                    stub_concept_key: stub_key,
+                    source_uri: uri,
+                    incoming_crosswalks,
+                });
+            }
+        }
+    }
 
     // 1. Check ConceptScheme metadata
     {
@@ -767,7 +1677,7 @@ pub async fn fetch_existing_scheme_state(
             .await
             .map_err(|e| Error::TypeDb(e.to_string()))?;
         let q = format!(
-            "match $s isa ConceptScheme, has schemeKey {}, has schemeVersion $ver, has importedAt $ts;\nselect $ver, $ts;",
+            "match $s isa ConceptScheme, has schemeKey {}, has schemeVersion $ver, has importedAt $ts;\ntry {{ $s has description $desc; }};\ntry {{ isGovernedBy (governedThing: $s, governingAuthority: $g); $g has organizationId $gbId; }};\nselect $ver, $ts, $desc, $gbId;",
             tql_str(scheme_key)
         );
         let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
@@ -788,6 +1698,20 @@ pub async fn fetch_existing_scheme_state(
                     .and_then(|c| c.try_get_datetime())
                 {
                     state.latest_imported_at = Some(ts.format("%Y-%m-%dT%H:%M:%S").to_string());
+                }
+                if let Some(desc) = row
+                    .get("desc")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                {
+                    state.description = Some(desc.to_string());
+                }
+                if let Some(gb_id) = row
+                    .get("gbId")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                {
+                    state.governing_body_id = Some(gb_id.to_string());
                 }
             }
         }
@@ -829,14 +1753,39 @@ pub async fn fetch_existing_scheme_state(
         }
     }
 
-    // 3. Read all concepts currently in this scheme
+    // 2b. Read existing VocabularyDomain links for this scheme
     {
         let tx = driver
             .transaction(database, TransactionType::Read)
             .await
             .map_err(|e| Error::TypeDb(e.to_string()))?;
         let q = format!(
-            "match $s isa ConceptScheme, has schemeKey {};\nconceptInScheme (concept: $c, scheme: $s);\n$c has conceptKey $key, has sourceUri $uri;\ntry {{ $c has definition $def; }};\ntry {{ $c has conceptVersion $cv; }};\ntry {{ $c has deprecated $dep; }};\ntry {{ conceptSourceConstruct (classifiedConcept: $c, constructKind: $sc); $sc has name $scName; }};\nselect $key, $uri, $def, $cv, $dep, $scName;",
+            "match $s isa ConceptScheme, has schemeKey {}; schemeDomain (categorizedScheme: $s, vocabularyDomain: $d); $d has name $dom;\nselect $dom;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                if let Some(dom) = row
+                    .get("dom")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                {
+                    state.domains.insert(dom.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Read all concepts currently in this scheme (scalar attributes + sourceConstruct)
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {};\nconceptInScheme (concept: $c, scheme: $s);\n$c has conceptKey $key, has sourceUri $uri;\ntry {{ $c has prefLabel $pref; }};\ntry {{ $c has definition $def; }};\ntry {{ $c has conceptVersion $cv; }};\ntry {{ $c has deprecated $dep; }};\ntry {{ conceptSourceConstruct (classifiedConcept: $c, constructKind: $sc); $sc has name $scName; }};\nselect $key, $uri, $pref, $def, $cv, $dep, $scName;",
             tql_str(scheme_key)
         );
         let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
@@ -857,6 +1806,11 @@ pub async fn fetch_existing_scheme_state(
                     .and_then(|c| c.try_get_string())
                     .unwrap_or_default()
                     .to_string();
+                let pref = row
+                    .get("pref")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned);
                 let def = row
                     .get("def")
                     .map_err(|e| Error::TypeDb(e.to_string()))?
@@ -883,12 +1837,355 @@ pub async fn fetch_existing_scheme_state(
                     ExistingConceptState {
                         concept_key: key,
                         source_uri: uri,
+                        pref_label: pref,
                         definition: def,
                         concept_version: cv,
                         deprecated: dep,
                         source_construct: sc,
+                        ..ExistingConceptState::default()
                     },
                 );
+            }
+        }
+    }
+
+    // 4. Read multi-valued labels, notations, and notes for concepts in this scheme
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {};\nconceptInScheme (concept: $c, scheme: $s);\n$c has conceptKey $key;\n{{\n  $c has altLabel $val; let $field = \"altLabel\";\n}} or {{\n  $c has hiddenLabel $val; let $field = \"hiddenLabel\";\n}} or {{\n  $c has notation $val; let $field = \"notation\";\n}} or {{\n  $c has scopeNote $val; let $field = \"scopeNote\";\n}} or {{\n  $c has example $val; let $field = \"example\";\n}} or {{\n  $c has vocabularyNote $val; $val isa! vocabularyNote; let $field = \"vocabularyNote\";\n}} or {{\n  $c has editorialNote $val; let $field = \"editorialNote\";\n}} or {{\n  $c has historyNote $val; let $field = \"historyNote\";\n}} or {{\n  $c has changeNote $val; let $field = \"changeNote\";\n}};\nselect $key, $field, $val;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(key) = row
+                    .get("key")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(field) = row
+                    .get("field")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(val) = row
+                    .get("val")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                if let Some(concept) = state.concepts.get_mut(key) {
+                    match field {
+                        "altLabel" => {
+                            concept.alt_labels.insert(val);
+                        }
+                        "hiddenLabel" => {
+                            concept.hidden_labels.insert(val);
+                        }
+                        "notation" => {
+                            concept.notations.insert(val);
+                        }
+                        "scopeNote" => {
+                            concept.scope_notes.insert(val);
+                        }
+                        "example" => {
+                            concept.examples.insert(val);
+                        }
+                        "vocabularyNote" => {
+                            concept.vocabulary_notes.insert(val);
+                        }
+                        "editorialNote" => {
+                            concept.editorial_notes.insert(val);
+                        }
+                        "historyNote" => {
+                            concept.history_notes.insert(val);
+                        }
+                        "changeNote" => {
+                            concept.change_notes.insert(val);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Read topConceptOf links
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; topConceptOf (topConcept: $c, topConceptScheme: $s); $c has conceptKey $key;\nselect $key;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                if let Some(key) = row
+                    .get("key")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                {
+                    if let Some(concept) = state.concepts.get_mut(key) {
+                        concept.is_top_concept = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Read hasDirectBroader edges for concepts in this scheme
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; conceptInScheme (concept: $n, scheme: $s); hasDirectBroader (narrowerThing: $n, directBroaderThing: $b); $n has conceptKey $nKey; $b has conceptKey $bKey;\nselect $nKey, $bKey;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(n_key) = row
+                    .get("nKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(b_key) = row
+                    .get("bKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                if let Some(concept) = state.concepts.get_mut(n_key) {
+                    concept.broader_keys.insert(b_key);
+                }
+            }
+        }
+    }
+
+    // 7. Read intra-scheme conceptRelatedTo edges
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; conceptInScheme (concept: $a, scheme: $s); conceptInScheme (concept: $b, scheme: $s); conceptRelatedTo (relatedConcept: $a, relatedConcept: $b); not {{ $a is $b; }}; $a has conceptKey $aKey; $b has conceptKey $bKey;\nselect $aKey, $bKey;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(a_key) = row
+                    .get("aKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(b_key) = row
+                    .get("bKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                state.related_pairs.insert(canonical_pair(a_key, b_key));
+            }
+        }
+    }
+
+    // 8. Read collections, conceptInCollection, and collectionInCollection
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; collectionInScheme (schemeCollection: $col, owningScheme: $s); $col has collectionKey $colKey, has name $colName;\ntry {{ $col has description $desc; }};\ntry {{ $col has sourceUri $uri; }};\nselect $colKey, $colName, $desc, $uri;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(col_key) = row
+                    .get("colKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let name = row
+                    .get("colName")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .unwrap_or_default()
+                    .to_string();
+                let desc = row
+                    .get("desc")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned);
+                let uri = row
+                    .get("uri")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned);
+                state.collections.insert(
+                    col_key.clone(),
+                    ExistingCollectionState {
+                        collection_key: col_key,
+                        name,
+                        description: desc,
+                        source_uri: uri,
+                        ..ExistingCollectionState::default()
+                    },
+                );
+            }
+        }
+    }
+
+    if !state.collections.is_empty() {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; collectionInScheme (schemeCollection: $col, owningScheme: $s); $col has collectionKey $colKey;\n{{\n  conceptInCollection (collectedConcept: $c, memberCollection: $col); $c has conceptKey $memberKey; let $kind = \"concept\";\n}} or {{\n  collectionInCollection (subCollection: $sub, parentCollection: $col); $sub has collectionKey $memberKey; let $kind = \"subCollection\";\n}};\nselect $colKey, $kind, $memberKey;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(col_key) = row
+                    .get("colKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(kind) = row
+                    .get("kind")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                else {
+                    continue;
+                };
+                let Some(member_key) = row
+                    .get("memberKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                if let Some(col) = state.collections.get_mut(col_key) {
+                    match kind {
+                        "concept" => {
+                            col.member_concept_keys.insert(member_key);
+                        }
+                        "subCollection" => {
+                            col.sub_collection_keys.insert(member_key);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Read outgoing conceptCrosswalk links owned by concepts in this scheme
+    {
+        let tx = driver
+            .transaction(database, TransactionType::Read)
+            .await
+            .map_err(|e| Error::TypeDb(e.to_string()))?;
+        let q = format!(
+            "match $s isa ConceptScheme, has schemeKey {}; conceptInScheme (concept: $src, scheme: $s);\n$xw isa conceptCrosswalk, links (sourceConcept: $src, targetConcept: $dst, strength: $str);\n$src has conceptKey $srcKey;\n$dst has conceptKey $dstKey, has sourceUri $dstUri;\n$str has name $strName;\ntry {{ $xw has crosswalkRationale $rat; }};\ntry {{ conceptInScheme (concept: $dst, scheme: $dstScheme); $dstScheme has schemeKey $dstSchemeKey; }};\nselect $srcKey, $dstKey, $dstUri, $strName, $rat, $dstSchemeKey;",
+            tql_str(scheme_key)
+        );
+        let answer = tx.query(q).await.map_err(|e| Error::TypeDb(e.to_string()))?;
+        if let QueryAnswer::ConceptRowStream(_, mut stream) = answer {
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| Error::TypeDb(e.to_string()))?;
+                let Some(src_key) = row
+                    .get("srcKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let Some(dst_key) = row
+                    .get("dstKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let Some(dst_uri) = row
+                    .get("dstUri")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let Some(strength) = row
+                    .get("strName")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .and_then(CrosswalkStrengthKind::parse)
+                else {
+                    continue;
+                };
+                let rationale = row
+                    .get("rat")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .map(ToOwned::to_owned);
+                let dst_in_scheme = row
+                    .get("dstSchemeKey")
+                    .map_err(|e| Error::TypeDb(e.to_string()))?
+                    .and_then(|c| c.try_get_string())
+                    .is_some();
+                let target_is_placeholder =
+                    !dst_in_scheme && dst_key.starts_with(UNRESOLVED_CONCEPT_PREFIX);
+
+                state.outgoing_crosswalks.insert(ExistingCrosswalkState {
+                    source_concept_key: src_key,
+                    target_concept_key: dst_key,
+                    target_source_uri: dst_uri,
+                    strength,
+                    rationale,
+                    target_is_placeholder,
+                });
             }
         }
     }
@@ -1101,5 +2398,24 @@ mod tests {
             escape_typeql_string("line1\n\"quoted\"\\path"),
             "line1\\n\\\"quoted\\\"\\\\path"
         );
+    }
+
+    #[test]
+    fn detects_importer_archived_definition_history_notes() {
+        assert!(is_archived_definition_history_note(
+            "3.0 definition: A flaw in software."
+        ));
+        assert!(is_archived_definition_history_note(
+            "v1.2.3 definition: Old meaning."
+        ));
+        assert!(is_archived_definition_history_note(
+            "previous definition: Old meaning."
+        ));
+        assert!(!is_archived_definition_history_note(
+            "Initial draft created in 2024."
+        ));
+        assert!(!is_archived_definition_history_note(
+            "Changed definition: clarified wording."
+        ));
     }
 }

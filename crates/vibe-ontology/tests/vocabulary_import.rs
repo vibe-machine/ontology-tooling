@@ -764,6 +764,735 @@ ex:Target a skos:Concept ;
     server.stop();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reimport_removes_dropped_edges_labels_notes_collections_crosswalks_and_definitions() {
+    let mut server = TypeDbServer::start();
+    let target = TypeDbTarget::local(server.address.clone());
+    let db = "vocab_reimport_reconcile";
+
+    setup_lingo_vocabularies_db(&target, db).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ext_path = tmp.path().join("ext.ttl");
+    let rec_v1_path = tmp.path().join("rec-v1.ttl");
+    let rec_v2_path = tmp.path().join("rec-v2.ttl");
+    let rec_v3_path = tmp.path().join("rec-v3.ttl");
+
+    std::fs::write(
+        &ext_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dct:  <http://purl.org/dc/terms/> .
+@prefix ext:  <http://example.org/ext#> .
+
+<http://example.org/ext#> a skos:ConceptScheme ;
+    dct:title "External Targets"@en ;
+    dct:hasVersion "1.0" .
+
+ext:Alpha a skos:Concept ; skos:prefLabel "Alpha"@en ; skos:topConceptOf <http://example.org/ext#> .
+ext:Beta  a skos:Concept ; skos:prefLabel "Beta"@en  ; skos:topConceptOf <http://example.org/ext#> .
+ext:Gamma a skos:Concept ; skos:prefLabel "Gamma"@en ; skos:topConceptOf <http://example.org/ext#> .
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &rec_v1_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dct:  <http://purl.org/dc/terms/> .
+@prefix rec:  <http://example.org/rec#> .
+@prefix ext:  <http://example.org/ext#> .
+
+<http://example.org/rec#> a skos:ConceptScheme ;
+    dct:title "Reconcile Scheme"@en ;
+    dct:description "Scheme description present only in v1."@en ;
+    dct:hasVersion "1.0" ;
+    dct:publisher "Org One" .
+
+rec:Root a skos:Concept ;
+    skos:topConceptOf <http://example.org/rec#> ;
+    skos:prefLabel "Root"@en ;
+    skos:definition "Root v1 definition."@en .
+
+rec:Item a skos:Concept ;
+    skos:topConceptOf <http://example.org/rec#> ;
+    skos:broader rec:Root ;
+    skos:related rec:Peer ;
+    skos:prefLabel "Item"@en ;
+    skos:definition "Item v1 definition to be dropped."@en ;
+    skos:altLabel "KeepAlt"@en, "DropAlt"@en ;
+    skos:hiddenLabel "keep-hid"@en, "drop-hid"@en ;
+    skos:notation "N-KEEP", "N-DROP" ;
+    skos:scopeNote "Keep scope"@en, "Drop scope"@en ;
+    skos:example "Keep ex"@en, "Drop ex"@en ;
+    skos:note "Keep note"@en, "Drop note"@en ;
+    skos:editorialNote "Keep ed"@en, "Drop ed"@en ;
+    skos:changeNote "Keep chg"@en, "Drop chg"@en ;
+    skos:historyNote "Keep hist"@en, "Drop hist"@en ;
+    skos:exactMatch ext:Alpha ;
+    skos:closeMatch ext:Beta .
+
+rec:Peer a skos:Concept ;
+    skos:broader rec:Root ;
+    skos:prefLabel "Peer"@en ;
+    skos:definition "Peer v1 definition."@en .
+
+rec:Doomed a skos:Concept ;
+    skos:topConceptOf <http://example.org/rec#> ;
+    skos:broader rec:Root ;
+    skos:related rec:Peer ;
+    skos:prefLabel "Doomed"@en ;
+    skos:definition "Will be removed in v2."@en ;
+    skos:relatedMatch ext:Gamma .
+
+rec:MainCol a skos:Collection ;
+    skos:prefLabel "Main Collection v1"@en ;
+    skos:definition "Collection description present only in v1."@en ;
+    skos:member rec:Item, rec:Doomed, rec:SubColKeep, rec:SubColDrop .
+
+rec:SubColKeep a skos:Collection ;
+    skos:prefLabel "Sub Collection Keep"@en ;
+    skos:member rec:Peer, rec:Item .
+
+rec:SubColDrop a skos:Collection ;
+    skos:prefLabel "Sub Collection Drop"@en ;
+    skos:member rec:Doomed .
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &rec_v2_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dct:  <http://purl.org/dc/terms/> .
+@prefix rec:  <http://example.org/rec#> .
+@prefix ext:  <http://example.org/ext#> .
+
+<http://example.org/rec#> a skos:ConceptScheme ;
+    dct:title "Reconcile Scheme"@en ;
+    dct:hasVersion "2.0" ;
+    dct:publisher "Org Two" .
+
+rec:Root a skos:Concept ;
+    skos:topConceptOf <http://example.org/rec#> ;
+    skos:prefLabel "Root"@en ;
+    skos:definition "Root v1 definition."@en .
+
+rec:Item a skos:Concept ;
+    skos:broader rec:Peer ;
+    skos:prefLabel "Item"@en ;
+    skos:altLabel "KeepAlt"@en ;
+    skos:hiddenLabel "keep-hid"@en ;
+    skos:notation "N-KEEP" ;
+    skos:scopeNote "Keep scope"@en ;
+    skos:example "Keep ex"@en ;
+    skos:note "Keep note"@en ;
+    skos:editorialNote "Keep ed"@en ;
+    skos:changeNote "Keep chg"@en ;
+    skos:historyNote "Keep hist"@en ;
+    skos:exactMatch ext:Beta .
+
+rec:Peer a skos:Concept ;
+    skos:broader rec:Root ;
+    skos:prefLabel "Peer"@en ;
+    skos:definition "Peer v2 definition."@en .
+
+rec:MainCol a skos:Collection ;
+    skos:prefLabel "Main Collection v2"@en ;
+    skos:member rec:Item, rec:SubColKeep .
+
+rec:SubColKeep a skos:Collection ;
+    skos:prefLabel "Sub Collection Keep"@en ;
+    skos:member rec:Peer .
+"#,
+    )
+    .unwrap();
+
+    // v3 is structurally identical to v2 at version 3.0 to ensure archived historyNotes survive
+    std::fs::write(
+        &rec_v3_path,
+        std::fs::read_to_string(&rec_v2_path)
+            .unwrap()
+            .replace("\"2.0\"", "\"3.0\""),
+    )
+    .unwrap();
+
+    // 1. Seed external target vocabulary
+    let ext_report = import_vocabulary(
+        &[ext_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("ext".into()),
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: true,
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import ext");
+    assert_eq!(ext_report.status, "ok");
+
+    // 2. Import reconcile v1.0
+    let v1_report = import_vocabulary(
+        &[rec_v1_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("rec".into()),
+                domains: vec!["domain-a".into(), "domain-b".into()],
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: false,
+            imported_at: Some("2026-11-01T10:00:00".into()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import rec v1");
+    assert_eq!(v1_report.crosswalk_count, 3);
+    assert_eq!(v1_report.unresolved_crosswalk_count, 0);
+
+    // 3. Re-import reconcile v2.0 with extensive drops/changes
+    let v2_report = import_vocabulary(
+        &[rec_v2_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("rec".into()),
+                domains: vec!["domain-b".into()],
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: true,
+            imported_at: Some("2026-12-01T10:00:00".into()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import rec v2");
+    assert_eq!(v2_report.status, "ok");
+    assert_eq!(v2_report.crosswalk_count, 1);
+    assert_eq!(v2_report.diff.changed_count(), 2); // Item (definition dropped) + Peer (definition changed)
+    assert_eq!(v2_report.diff.deprecated_count(), 1); // Doomed
+
+    // Scheme description dropped, governing body switched, domain-a removed
+    let scheme_desc = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec", has description $d; select $d;"#,
+    )
+    .await;
+    assert!(scheme_desc.is_empty(), "dropped scheme description must be removed");
+
+    let scheme_gb = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; isGovernedBy (governedThing: $s, governingAuthority: $g); $g has name $n; select $n;"#,
+    )
+    .await;
+    assert_eq!(scheme_gb.len(), 1);
+    assert_eq!(scheme_gb[0].get("n").map(String::as_str), Some("Org Two"));
+
+    let scheme_doms: BTreeSet<String> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; schemeDomain (categorizedScheme: $s, vocabularyDomain: $d); $d has name $n; select $n;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| r.get("n").cloned())
+    .collect();
+    assert_eq!(scheme_doms, BTreeSet::from(["domain-b".to_string()]));
+
+    // rec:Item dropped its definition -> must NOT still have old definition, MUST archive to historyNote
+    let item_def = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey "rec:Item", has definition $d; select $d;"#,
+    )
+    .await;
+    assert!(item_def.is_empty(), "dropped definition must be removed from rec:Item");
+
+    // Multi-valued labels/notations/notes on rec:Item: ONLY kept values + archived historyNote!
+    for (attr, exact_type, expected) in [
+        ("altLabel", false, vec!["KeepAlt"]),
+        ("hiddenLabel", false, vec!["keep-hid"]),
+        ("notation", false, vec!["N-KEEP"]),
+        ("scopeNote", false, vec!["Keep scope"]),
+        ("example", false, vec!["Keep ex"]),
+        ("vocabularyNote", true, vec!["Keep note"]),
+        ("editorialNote", false, vec!["Keep ed"]),
+        ("changeNote", false, vec!["Keep chg"]),
+        (
+            "historyNote",
+            false,
+            vec![
+                "1.0 definition: Item v1 definition to be dropped.",
+                "Keep hist",
+            ],
+        ),
+    ] {
+        let guard = if exact_type {
+            format!(" $v isa! {attr};")
+        } else {
+            String::new()
+        };
+        let q = format!(
+            r#"match $c isa VocabularyConcept, has conceptKey "rec:Item", has {attr} $v;{guard} select $v;"#
+        );
+        let actual: BTreeSet<String> = run_read_query(&target, db, &q)
+            .await
+            .into_iter()
+            .filter_map(|r| r.get("v").cloned())
+            .collect();
+        let expected_set: BTreeSet<String> = expected.into_iter().map(ToOwned::to_owned).collect();
+        assert_eq!(
+            actual, expected_set,
+            "mismatch on rec:Item {attr}: got {actual:?}, expected {expected_set:?}"
+        );
+    }
+
+    // topConceptOf: ONLY rec:Root (rec:Item and rec:Doomed dropped!)
+    let top_keys: BTreeSet<String> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; topConceptOf (topConcept: $c, topConceptScheme: $s); $c has conceptKey $k; select $k;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| r.get("k").cloned())
+    .collect();
+    assert_eq!(top_keys, BTreeSet::from(["rec:Root".to_string()]));
+
+    // hasDirectBroader: ONLY (rec:Item -> rec:Peer) and (rec:Peer -> rec:Root)
+    let broader_edges: BTreeSet<(String, String)> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; conceptInScheme (concept: $n, scheme: $s); hasDirectBroader (narrowerThing: $n, directBroaderThing: $b); $n has conceptKey $nk; $b has conceptKey $bk; select $nk, $bk;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| Some((r.get("nk")?.clone(), r.get("bk")?.clone())))
+    .collect();
+    assert_eq!(
+        broader_edges,
+        BTreeSet::from([
+            ("rec:Item".to_string(), "rec:Peer".to_string()),
+            ("rec:Peer".to_string(), "rec:Root".to_string()),
+        ])
+    );
+
+    // conceptRelatedTo: ALL dropped -> EMPTY!
+    let related_edges = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; conceptInScheme (concept: $a, scheme: $s); conceptRelatedTo (relatedConcept: $a, relatedConcept: $b); not { $a is $b; }; $a has conceptKey $ak; $b has conceptKey $bk; select $ak, $bk;"#,
+    )
+    .await;
+    assert!(
+        related_edges.is_empty(),
+        "dropped conceptRelatedTo edges must be removed, got {related_edges:?}"
+    );
+
+    // Collections: SubColDrop completely gone; MainCol renamed + description dropped + members pruned
+    let cols: BTreeSet<(String, String)> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; collectionInScheme (schemeCollection: $col, owningScheme: $s); $col has collectionKey $k, has name $n; select $k, $n;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| Some((r.get("k")?.clone(), r.get("n")?.clone())))
+    .collect();
+    assert_eq!(
+        cols,
+        BTreeSet::from([
+            ("rec:MainCol".to_string(), "Main Collection v2".to_string()),
+            ("rec:SubColKeep".to_string(), "Sub Collection Keep".to_string()),
+        ])
+    );
+    let main_col_desc = run_read_query(
+        &target,
+        db,
+        r#"match $col isa VocabularyCollection, has collectionKey "rec:MainCol", has description $d; select $d;"#,
+    )
+    .await;
+    assert!(main_col_desc.is_empty(), "dropped collection description must be removed");
+
+    let col_members: BTreeSet<(String, String)> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; collectionInScheme (schemeCollection: $col, owningScheme: $s); conceptInCollection (collectedConcept: $c, memberCollection: $col); $col has collectionKey $ck; $c has conceptKey $mk; select $ck, $mk;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| Some((r.get("ck")?.clone(), r.get("mk")?.clone())))
+    .collect();
+    assert_eq!(
+        col_members,
+        BTreeSet::from([
+            ("rec:MainCol".to_string(), "rec:Item".to_string()),
+            ("rec:SubColKeep".to_string(), "rec:Peer".to_string()),
+        ])
+    );
+
+    let sub_cols: BTreeSet<(String, String)> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; collectionInScheme (schemeCollection: $par, owningScheme: $s); collectionInCollection (subCollection: $sub, parentCollection: $par); $par has collectionKey $pk; $sub has collectionKey $sk; select $pk, $sk;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| Some((r.get("pk")?.clone(), r.get("sk")?.clone())))
+    .collect();
+    assert_eq!(
+        sub_cols,
+        BTreeSet::from([("rec:MainCol".to_string(), "rec:SubColKeep".to_string())])
+    );
+
+    // Outgoing crosswalks: ONLY (rec:Item --exactMatch--> ext:Beta)
+    let xws: BTreeSet<(String, String, String)> = run_read_query(
+        &target,
+        db,
+        r#"match $s isa ConceptScheme, has schemeKey "rec"; conceptInScheme (concept: $src, scheme: $s); conceptCrosswalk (sourceConcept: $src, targetConcept: $dst, strength: $str); $src has conceptKey $sk; $dst has conceptKey $dk; $str has name $sn; select $sk, $sn, $dk;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| Some((r.get("sk")?.clone(), r.get("sn")?.clone(), r.get("dk")?.clone())))
+    .collect();
+    assert_eq!(
+        xws,
+        BTreeSet::from([(
+            "rec:Item".to_string(),
+            "exactMatch".to_string(),
+            "ext:Beta".to_string(),
+        )])
+    );
+
+    // Doomed concept stays in scheme as deprecated true (never hard-deleted)
+    let doomed_dep = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey "rec:Doomed", has deprecated $d; select $d;"#,
+    )
+    .await;
+    assert_eq!(doomed_dep.len(), 1);
+    assert_eq!(doomed_dep[0].get("d").map(String::as_str), Some("true"));
+
+    // 4. Re-import v3.0 and verify importer-archived historyNotes are preserved!
+    let v3_report = import_vocabulary(
+        &[rec_v3_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("rec".into()),
+                domains: vec!["domain-b".into()],
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: true,
+            imported_at: Some("2026-12-08T10:00:00".into()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import rec v3");
+    assert_eq!(v3_report.status, "ok");
+
+    let peer_hist: BTreeSet<String> = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey "rec:Peer", has historyNote $h; select $h;"#,
+    )
+    .await
+    .into_iter()
+    .filter_map(|r| r.get("h").cloned())
+    .collect();
+    assert_eq!(
+        peer_hist,
+        BTreeSet::from(["1.0 definition: Peer v1 definition.".to_string()])
+    );
+
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crosswalks_survive_reverse_import_order_and_warn_when_unresolved() {
+    let mut server = TypeDbServer::start();
+    let target = TypeDbTarget::local(server.address.clone());
+    let db = "vocab_crosswalk_order";
+
+    setup_lingo_vocabularies_db(&target, db).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let oslc_path = tmp.path().join("oslc-cm-3.0.ttl");
+    let seon_path = tmp.path().join("seon-spo.owl");
+    let pending_v1_path = tmp.path().join("pending-v1.ttl");
+    let pending_v2_path = tmp.path().join("pending-v2.ttl");
+
+    std::fs::write(&oslc_path, OSLC_CM_V30_TTL).unwrap();
+    std::fs::write(&seon_path, SEON_SPO_OWL).unwrap();
+    std::fs::write(
+        &pending_v1_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix p:    <http://example.org/pending#> .
+
+<http://example.org/pending#> a skos:ConceptScheme ; skos:prefLabel "Pending"@en .
+p:Source a skos:Concept ;
+    skos:prefLabel "Source"@en ;
+    skos:topConceptOf <http://example.org/pending#> ;
+    skos:exactMatch <http://example.org/never-imported#Target> .
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &pending_v2_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix p:    <http://example.org/pending#> .
+
+<http://example.org/pending#> a skos:ConceptScheme ; skos:prefLabel "Pending"@en .
+p:Source a skos:Concept ;
+    skos:prefLabel "Source"@en ;
+    skos:topConceptOf <http://example.org/pending#> .
+"#,
+    )
+    .unwrap();
+
+    // 0. Offline mode (no live DB) warns on external crosswalk, does not over-report crosswalkCount,
+    // and emits valid TypeQL batches that execute cleanly against TypeDB 3.14.
+    let offline_out = tmp.path().join("offline-out");
+    let offline_report = import_vocabulary(
+        std::slice::from_ref(&oslc_path),
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("oslc-cm".into()),
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            output_dir: Some(offline_out.clone()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("offline OSLC import");
+    assert_eq!(offline_report.status, "warn");
+    assert_eq!(offline_report.crosswalk_count, 0);
+    assert_eq!(offline_report.unresolved_crosswalk_count, 1);
+    assert!(offline_report
+        .validation
+        .findings
+        .iter()
+        .any(|f| f.code == "UNRESOLVED_CROSSWALK"));
+
+    let offline_db = "vocab_offline_batch_smoke";
+    setup_lingo_vocabularies_db(&target, offline_db).await;
+    let addresses = Addresses::try_from_address_str(&target.address).expect("address");
+    let credentials = Credentials::new(&target.username, &target.password);
+    let driver = TypeDBDriver::new(
+        addresses,
+        credentials,
+        DriverOptions::new(DriverTlsConfig::disabled()),
+    )
+    .await
+    .expect("connect");
+    for batch_path in &offline_report.output_files {
+        let content = read_file(batch_path);
+        let tx = driver
+            .transaction(offline_db, TransactionType::Write)
+            .await
+            .expect("open offline batch write tx");
+        for raw_stmt in content.split("\n\n") {
+            let stmt: String = raw_stmt
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let trimmed = stmt.trim();
+            if !trimmed.is_empty() {
+                tx.query(trimmed).await.unwrap_or_else(|e| {
+                    panic!(
+                        "offline batch {} failed on:\n{trimmed}\nerror: {e}",
+                        batch_path.display()
+                    )
+                });
+            }
+        }
+        tx.commit().await.unwrap_or_else(|e| {
+            panic!("offline batch {} commit failed: {e}", batch_path.display())
+        });
+    }
+
+    // 1. Import OSLC BEFORE SEON (reverse order!) -> warns, reports unresolved=1 / resolved=0, defers via placeholder
+    let oslc_report = import_vocabulary(
+        &[oslc_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("oslc-cm".into()),
+                domains: vec!["software-engineering".into()],
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: true,
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import OSLC before SEON");
+    assert!(oslc_report.applied);
+    assert_eq!(oslc_report.status, "warn");
+    assert_eq!(oslc_report.crosswalk_count, 0);
+    assert_eq!(oslc_report.unresolved_crosswalk_count, 1);
+    assert!(oslc_report
+        .validation
+        .findings
+        .iter()
+        .any(|f| f.code == "UNRESOLVED_CROSSWALK"));
+
+    let lingo_queries = sibling_repo("ontology-lingo").join("queries");
+
+    // Placeholder must NOT leak into V02 or V07 before SEON arrives
+    let v02_before = run_read_query(
+        &target,
+        db,
+        &read_file(&lingo_queries.join("v02-scheme-concepts-and-top-concepts.tql")),
+    )
+    .await;
+    assert_eq!(v02_before.len(), 6);
+    let v07_before = run_read_query(
+        &target,
+        db,
+        &read_file(&lingo_queries.join("v07-crosswalks-and-inverses.tql")),
+    )
+    .await;
+    assert!(v07_before.is_empty());
+
+    // 2. Import SEON SECOND -> automatically adopts OSLC's deferred crosswalk and removes the placeholder!
+    let seon_report = import_vocabulary(
+        &[seon_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("seon-spo".into()),
+                domains: vec!["software-engineering".into()],
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            strict: true,
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import SEON after OSLC");
+    assert!(seon_report.applied);
+    assert_eq!(seon_report.status, "ok");
+    assert_eq!(seon_report.adopted_crosswalk_count, 1);
+    assert_eq!(seon_report.unresolved_crosswalk_count, 0);
+
+    // V07 MUST now return both forward narrowMatch and inverted broadMatch!
+    let v07_after = run_read_query(
+        &target,
+        db,
+        &read_file(&lingo_queries.join("v07-crosswalks-and-inverses.tql")),
+    )
+    .await;
+    assert!(v07_after.iter().any(|r| {
+        r.get("sourceKey").map(String::as_str) == Some("oslc-cm:Defect")
+            && r.get("matchKind").map(String::as_str) == Some("narrowMatch")
+            && r.get("targetKey").map(String::as_str) == Some("seon-spo:SoftwareIssue")
+    }));
+    assert!(v07_after.iter().any(|r| {
+        r.get("sourceKey").map(String::as_str) == Some("seon-spo:SoftwareIssue")
+            && r.get("matchKind").map(String::as_str) == Some("broadMatch")
+            && r.get("targetKey").map(String::as_str) == Some("oslc-cm:Defect")
+    }));
+
+    // Zero _unresolved: placeholders left in Knowledge!
+    let remaining_stubs = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey $k; $k like "^_unresolved:"; select $k;"#,
+    )
+    .await;
+    assert!(
+        remaining_stubs.is_empty(),
+        "placeholder should have been removed after SEON adoption, found {remaining_stubs:?}"
+    );
+
+    // 3. Dropping an unresolved crosswalk before target ever arrives must clean up the orphaned placeholder!
+    let pend_v1 = import_vocabulary(
+        &[pending_v1_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("pending".into()),
+                scheme_version: Some("1.0".into()),
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import pending v1");
+    assert_eq!(pend_v1.unresolved_crosswalk_count, 1);
+
+    let stubs_after_v1 = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey $k; $k like "^_unresolved:"; select $k;"#,
+    )
+    .await;
+    assert_eq!(stubs_after_v1.len(), 1);
+
+    let pend_v2 = import_vocabulary(
+        &[pending_v2_path],
+        &ImportOptions {
+            parse: ParseOptions {
+                scheme_key: Some("pending".into()),
+                scheme_version: Some("2.0".into()),
+                language: "en".into(),
+                ..ParseOptions::default()
+            },
+            target: Some(target.clone()),
+            database: Some(db.into()),
+            ..ImportOptions::default()
+        },
+    )
+    .await
+    .expect("import pending v2");
+    assert_eq!(pend_v2.status, "ok");
+    assert_eq!(pend_v2.unresolved_crosswalk_count, 0);
+
+    let stubs_after_v2 = run_read_query(
+        &target,
+        db,
+        r#"match $c isa VocabularyConcept, has conceptKey $k; $k like "^_unresolved:"; select $k;"#,
+    )
+    .await;
+    assert!(
+        stubs_after_v2.is_empty(),
+        "orphaned placeholder must be deleted when its last crosswalk is dropped, found {stubs_after_v2:?}"
+    );
+
+    server.stop();
+}
+
 // ── Test helpers ────────────────────────────────────────────────────────────
 
 async fn setup_lingo_vocabularies_db(target: &TypeDbTarget, database: &str) {

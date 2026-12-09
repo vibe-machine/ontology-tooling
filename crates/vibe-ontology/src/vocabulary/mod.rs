@@ -22,14 +22,15 @@ use crate::apply::TypeDbTarget;
 use crate::error::{Error, Result};
 
 pub use ir::{
-    CrosswalkIr, CrosswalkStrengthKind, ExistingConceptState, ExistingSchemeState,
-    FindingSeverity, GoverningBodySpec, ImportDiff, ImportMode, ImportReport, InputFormat,
-    ParseOptions, SourceConstructKind, TypeQlBatch, ValidationFinding, ValidationReport,
+    CrosswalkIr, CrosswalkStrengthKind, ExistingCollectionState, ExistingConceptState,
+    ExistingCrosswalkState, ExistingSchemeState, FindingSeverity, GoverningBodySpec, ImportDiff,
+    ImportMode, ImportReport, InputFormat, ParseOptions, PendingPlaceholderAdoption,
+    ResolvedExternalTarget, SourceConstructKind, TypeQlBatch, ValidationFinding, ValidationReport,
     VocabularyCollectionIr, VocabularyConceptIr, VocabularySchemeIr,
 };
 pub use typeql::{
-    apply_import_plan, audit_live_integrity, build_import_plan, fetch_existing_scheme_state,
-    ImportPlan, DEFAULT_MAX_BATCH_BLOCKS,
+    apply_import_plan, audit_live_integrity, build_import_plan, fetch_existing_import_state,
+    fetch_existing_scheme_state, ImportPlan, DEFAULT_MAX_BATCH_BLOCKS, UNRESOLVED_CONCEPT_PREFIX,
 };
 pub use validate::validate_and_remediate;
 
@@ -183,10 +184,10 @@ pub async fn import_vocabulary(
     }
 
     let existing = if has_live_db {
-        fetch_existing_scheme_state(
+        fetch_existing_import_state(
             options.target.as_ref().unwrap(),
             options.database.as_deref().unwrap(),
-            &scheme.scheme_key,
+            &scheme,
         )
         .await?
     } else {
@@ -199,6 +200,7 @@ pub async fn import_vocabulary(
         options.imported_at.as_deref(),
         options.max_batch_blocks,
     );
+    validation.findings.extend(plan.plan_findings.clone());
 
     let mut output_files = Vec::new();
     if let Some(ref out_dir) = options.output_dir {
@@ -217,7 +219,7 @@ pub async fn import_vocabulary(
         }
     }
 
-    let status = if validation.has_strict_failures() {
+    let status = if validation.has_strict_failures() || plan.unresolved_crosswalk_count > 0 {
         "warn".to_string()
     } else {
         "ok".to_string()
@@ -236,7 +238,9 @@ pub async fn import_vocabulary(
         concept_count: scheme.concepts.len(),
         top_concept_count: scheme.concepts.values().filter(|c| c.is_top_concept).count(),
         collection_count: scheme.collections.len(),
-        crosswalk_count: scheme.crosswalks.len(),
+        crosswalk_count: plan.resolved_crosswalk_count,
+        unresolved_crosswalk_count: plan.unresolved_crosswalk_count,
+        adopted_crosswalk_count: plan.adopted_crosswalk_count,
         source_construct_counts: typeql::source_construct_counts(&scheme),
         batch_count: plan.batches.len(),
         applied,
