@@ -580,6 +580,14 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
+    /// Whether the candidate declares a non-empty `migration.supportsUpgradeFrom` floor.
+    fn declares_supported_sources(&self) -> bool {
+        self.package
+            .pointer("/migration/supportsUpgradeFrom")
+            .and_then(Value::as_array)
+            .is_some_and(|ranges| !ranges.is_empty())
+    }
+
     /// Whether the candidate's `supportsUpgradeFrom` covers `version`.
     fn supports(&self, version: &SemanticVersion) -> bool {
         let next = SemanticVersion {
@@ -865,8 +873,9 @@ pub async fn check_upgrade(
         );
     }
 
-    // The database that lived through history.
-    if !tags.is_empty() {
+    // The database that lived through supported history.
+    let history_tags = history_tags_for_candidate(&candidate, &tags);
+    if !history_tags.is_empty() {
         let started = Instant::now();
         let database = "upgrade_through_history".to_string();
         let mut notes = Vec::new();
@@ -875,7 +884,7 @@ pub async fn check_upgrade(
         if let Err(error) = fresh_database(target, &database, &candidate, limit).await {
             status = Some(CaseStatus::Failed(format!("dependencies: {error}")));
         }
-        for (tag, tag_version) in &tags {
+        for (tag, tag_version) in history_tags {
             if status.is_some() {
                 break;
             }
@@ -1055,6 +1064,21 @@ pub async fn stored_question_counts(
     Ok(Some((expected, present, answered)))
 }
 
+/// Select the released tags to replay in `upgrade_through_history`.
+/// When `migration.supportsUpgradeFrom` is declared, skip older unsupported tags
+/// so deprecated releases with obsolete migrations are not replayed.
+fn history_tags_for_candidate<'a>(
+    candidate: &Candidate<'_>,
+    tags: &'a [(String, SemanticVersion)],
+) -> Vec<&'a (String, SemanticVersion)> {
+    if !candidate.declares_supported_sources() {
+        return tags.iter().collect();
+    }
+    tags.iter()
+        .filter(|(_, version)| candidate.supports(version) || candidate.has_plan_from(version))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,5 +1096,52 @@ mod tests {
                 vec!["data/x.tql".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn history_tags_skip_unsupported_versions_when_floor_declared() {
+        let candidate = Candidate {
+            repo_path: Path::new("."),
+            package: serde_json::json!({
+                "migration": {
+                    "supportsUpgradeFrom": [">=1.1.2 <1.2.0"],
+                    "plans": []
+                }
+            }),
+            version_text: "1.2.0".to_string(),
+            repo_url: String::new(),
+            dependencies: Vec::new(),
+        };
+        let tags = vec![
+            ("v1.0.2".to_string(), SemanticVersion { major: 1, minor: 0, patch: 2 }),
+            ("v1.1.0".to_string(), SemanticVersion { major: 1, minor: 1, patch: 0 }),
+            ("v1.1.1".to_string(), SemanticVersion { major: 1, minor: 1, patch: 1 }),
+            ("v1.1.2".to_string(), SemanticVersion { major: 1, minor: 1, patch: 2 }),
+        ];
+        let selected: Vec<&str> = history_tags_for_candidate(&candidate, &tags)
+            .into_iter()
+            .map(|(tag, _)| tag.as_str())
+            .collect();
+        assert_eq!(selected, vec!["v1.1.2"]);
+    }
+
+    #[test]
+    fn history_tags_keep_all_versions_without_declared_floor() {
+        let candidate = Candidate {
+            repo_path: Path::new("."),
+            package: serde_json::json!({}),
+            version_text: "1.2.0".to_string(),
+            repo_url: String::new(),
+            dependencies: Vec::new(),
+        };
+        let tags = vec![
+            ("v1.0.2".to_string(), SemanticVersion { major: 1, minor: 0, patch: 2 }),
+            ("v1.1.2".to_string(), SemanticVersion { major: 1, minor: 1, patch: 2 }),
+        ];
+        let selected: Vec<&str> = history_tags_for_candidate(&candidate, &tags)
+            .into_iter()
+            .map(|(tag, _)| tag.as_str())
+            .collect();
+        assert_eq!(selected, vec!["v1.0.2", "v1.1.2"]);
     }
 }
