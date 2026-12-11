@@ -190,6 +190,7 @@ fn help_includes_all_subcommands() {
         .stdout(contains("tui"))
         .stdout(contains("corpus"))
         .stdout(contains("diff"))
+        .stdout(contains("import-vocabulary"))
         .stdout(contains("validate-migration"))
         .stdout(contains("validate-package"))
         .stdout(contains("version"))
@@ -243,4 +244,81 @@ fn split_apply_units_writes_units_and_reports_hashes() {
     assert!(root
         .join("generated/apply-units/data/other/0001.tql")
         .exists());
+}
+
+#[test]
+fn import_vocabulary_emits_batches_and_json_report() {
+    let dir = TempDir::new().unwrap();
+    let ttl_path = dir.path().join("oslc.ttl");
+    let out_dir = dir.path().join("out");
+    write(
+        &ttl_path,
+        r#"
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dct:  <http://purl.org/dc/terms/> .
+@prefix cm:   <http://open-services.net/ns/cm#> .
+
+<http://open-services.net/ns/cm#> a owl:Ontology ;
+    dct:title "OSLC CM"@en ;
+    owl:versionInfo "3.0" .
+
+cm:Defect a owl:Class ;
+    rdfs:label "Defect"@en ;
+    skos:altLabel "Bug"@en, "Defect"@en ;
+    skos:definition "A software flaw."@en .
+"#,
+    );
+
+    let output = Command::cargo_bin("ont")
+        .unwrap()
+        .args(["--format", "json", "import-vocabulary", "--input"])
+        .arg(&ttl_path)
+        .args([
+            "--scheme-key",
+            "oslc-cm",
+            "--domain",
+            "software-engineering",
+            "--output-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["schemeKey"], "oslc-cm");
+    assert_eq!(report["schemeVersion"], "3.0");
+    assert_eq!(report["conceptCount"], 1);
+    assert_eq!(report["validation"]["s13DeduplicatedCount"], 1);
+    assert_eq!(report["applied"], false);
+    assert!(report["outputFiles"].as_array().unwrap().len() >= 3);
+}
+
+#[test]
+fn import_vocabulary_strict_fails_on_s27_conflict() {
+    let dir = TempDir::new().unwrap();
+    let ttl_path = dir.path().join("bad.ttl");
+    write(
+        &ttl_path,
+        r#"
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix ex:   <http://example.org/> .
+
+ex:S a skos:ConceptScheme ; skos:prefLabel "Bad"@en .
+ex:A a skos:Concept ; skos:prefLabel "A"@en ; skos:topConceptOf ex:S .
+ex:B a skos:Concept ; skos:prefLabel "B"@en ; skos:broader ex:A ; skos:related ex:A .
+"#,
+    );
+
+    Command::cargo_bin("ont")
+        .unwrap()
+        .args(["import-vocabulary", "--input"])
+        .arg(&ttl_path)
+        .args(["--scheme-key", "bad", "--strict"])
+        .assert()
+        .failure()
+        .stderr(contains("S27"));
 }
